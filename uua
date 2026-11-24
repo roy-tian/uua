@@ -3244,8 +3244,9 @@ _rep() {
 }
 
 
-# $1 cut or padded to exactly $2 columns, into REPLY. Widths are the
-# ones the system reports, so a log line in Chinese is cut right too.
+# $1 cut or padded to exactly $2 columns, into REPLY; a text that had
+# to be cut ends in "...". Widths are the ones the system reports, so
+# a log line in Chinese is cut right too.
 _fit() {
   local s="$1"
   local -i w="$2" n
@@ -3258,13 +3259,19 @@ _fit() {
   n=${(m)#s}
 
   if (( n > w )); then
+    # Too narrow for "...": the dots that fit.
+    if (( w < 3 )); then
+      _rep "." "$w"
+      return
+    fi
+
     s="${s[1,w]}"
 
-    while (( ${(m)#s} > w - 1 )); do
+    while (( ${(m)#s} > w - 3 )); do
       s="${s[1,-2]}"
     done
 
-    REPLY="$s…"
+    REPLY="$s..."
   else
     _rep " " $(( w - n ))
     REPLY="$s$REPLY"
@@ -3679,7 +3686,7 @@ _board_lines() {
   done
 
   (( $#keys < $#visible )) &&
-    out+=("$C_DIM${(l:ind:: :)e0}$at$(( ind + 1 ))G… $(( $#visible - $#keys )) more$C_RESET")
+    out+=("$C_DIM${(l:ind:: :)e0}$at$(( ind + 1 ))G... $(( $#visible - $#keys )) more$C_RESET")
 
   reply=("${out[@]}")
 }

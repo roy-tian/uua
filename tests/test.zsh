@@ -993,6 +993,18 @@ expect "jobs: a job that died" "failed|ended without a result" "$_UUA_J_ROW[dies
 expect "jobs: both counted as failures" 2 "$_UUA_FAILED_STEPS"
 expect "jobs: nothing left running" "" "$(pgrep -f 'last words')"
 
+# A text too long for its column is cut and ends in "..."; a column
+# too narrow for that gets the dots that fit.
+fit() {
+  _fit "$1" "$2"
+  print -r -- "$REPLY"
+}
+
+expect "fit: padded to its column"  "abc  "   "$(fit abc 5)"
+expect "fit: cut ends in ..."       "ab..."   "$(fit abcdef 5)"
+expect "fit: narrower than ..."     ".."      "$(fit abcdef 2)"
+expect "fit: no column at all"      ""        "$(fit abcdef 0)"
+
 # Every board line fits the terminal, whatever its width.
 reset_plan
 _plan_add a one "a job" "" _job_slow_b
@@ -1015,7 +1027,7 @@ plain() {
   print -r -- "${(F)${@//$'\e'\[[0-9;?]#[A-Za-z]/}}"
 }
 
-for cols in 120 100 80 60 40; do
+for cols in 120 100 80 60 40 26; do
   _UUA_COLS=$cols
   _board_lines 0
   widest=0
@@ -1029,7 +1041,7 @@ done
 
 _UUA_COLS=100
 _board_lines 0
-expect "board: a waiting row" yes "$(has "$(plain $reply)" "◌  a waiting j… waiting for running")"
+expect "board: a waiting row" yes "$(has "$(plain $reply)" "◌  a waiting... waiting for running")"
 expect "board: the latest log line" yes "$(has "$(plain $reply)" "installing  Get:2 second")"
 expect "board: columns placed" yes "$(has "$reply[3]" $'\e[12G')"
 
@@ -1050,7 +1062,7 @@ _UUA_COLS=100
 _board_lines 1
 expect "board: the header" yes "$(has "$reply[1]" " ✓ UUA  ==")"
 expect "board: sub-lines in the last frame" yes "$(has "$(plain $reply)" "· a sub-line")"
-expect "board: a full bar when done" yes "$(has "$(plain $reply)" "…  ===================  ")"
+expect "board: a full bar when done" yes "$(has "$(plain $reply)" "...  ===================  ")"
 expect "board: the run's bar" yes "$(has "$(plain $reply[1])" " ✓ UUA  ===")"
 expect "board: absent rows are hidden" no "$(has "$(plain $reply)" "not installed")"
 expect "board: a never-started row stays" yes "$(has "$(plain $reply)" "not started")"
