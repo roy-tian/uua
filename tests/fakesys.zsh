@@ -1,11 +1,11 @@
 #!/usr/bin/env zsh
 
-# Builds a fake system for uua under directory $1: stub apt-get, sudo,
-# curl and dpkg-query, an nvm with Node 22 installed and 24 out, npm, Bun,
-# the five AI CLIs, rustup with two toolchains, uv with two Python
-# versions and two tools, and Oh My Zsh with two plugins (git clones of
-# local remotes), each with an update waiting and a pause where the
-# real one would download. `make demo` runs uua against it, and the
+# Builds a fake system for uua under directory $1: stub apt-get, apt,
+# apt-mark, sudo, curl and dpkg-query, an nvm with Node 22 installed and
+# 24 out, npm, Bun, the five AI CLIs, rustup with two toolchains, uv with
+# two Python versions and two tools, and Oh My Zsh with two plugins (git
+# clones of local remotes), each with an update waiting and a pause where
+# the real one would download. `make demo` runs uua against it, and the
 # tests drive it; nothing outside $1 is touched.
 # FAKE_SPEED scales the pauses (1 is demo speed). Run uua with the
 # environment `fakesys.zsh $1 env` prints.
@@ -152,6 +152,21 @@ case " $* " in
     i=0; while [ $i -lt $unused ]; do echo "Removing oldfake$i ..."; nap 0.3; i=$((i + 1)); done
     echo 0 >@F@/db/apt-unused ;;
 esac
+EOF
+
+
+# Every installed package is in an enabled source and none is held.
+script_to "$F/bin/apt" <<'EOF'
+#!/bin/sh
+case " $* " in
+  *" list "*) echo "Listing..." ;;
+esac
+EOF
+
+
+script_to "$F/bin/apt-mark" <<'EOF'
+#!/bin/sh
+exit 0
 EOF
 
 

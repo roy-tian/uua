@@ -63,6 +63,7 @@ uua --help          # full option and behavior reference
 
 - **Combine filters**: Group flags can be combined freely (e.g., `uua --apt --ai`).
 - **Safe cleanup (`--prune` / `--prune-only`)**: Nothing is removed unless `--prune` is passed. With `--prune`, UUA removes Node.js releases older than the current LTS (keeping `default` and any release used by a running process), older standalone Codex releases, and unused APT packages (`apt-get autoremove`). Rust toolchains are never removed, and neither are the Python patch releases uv keeps after an upgrade (virtual environments may still use them). `uua --prune-only` runs just that cleanup with no updates around it; it takes the same group flags, and `--check --prune-only` reports what it would remove.
+- **Packages nothing updates**: The APT group warns, on one line with a few examples, about installed packages whose version no enabled source has, such as those from a third-party source that a release upgrade disabled, a removed PPA, or a `.deb` installed by hand, since they get no updates, security fixes included. `--verbose` lists them all with their versions. Packages held with `apt-mark hold` are left out.
 - **Safe interruption (`Ctrl-C`)**: Cancels active jobs and pending APT downloads immediately; if `dpkg` is already running, UUA waits for it to finish safely.
 
 ### Exit Codes

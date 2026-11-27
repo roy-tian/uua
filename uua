@@ -1432,6 +1432,91 @@ _apt_unused() {
 }
 
 
+# Installed packages whose installed version no enabled source has, as
+# "name version" lines: the ones "apt list" marks "local". Nothing
+# updates them: their source was disabled (a release upgrade disables
+# the third-party ones) or removed, an older release left them behind,
+# or a .deb was installed by hand. Not ?obsolete, which skips a package
+# the release ships too, only older: apt never moves to that one. A
+# held package is left out, as the hold already says not to update it,
+# and so is a kernel ABI package (linux-image-6.8.0-40-generic): a newer
+# kernel replaces it under another name, and the archive drops it. The
+# hold list names a foreign-architecture package "name:arch", so names
+# are compared without it. apt translates the marker, hence the C locale.
+_apt_stranded() {
+  local -a held
+
+  held=(${(f)"$(apt-mark showhold 2>/dev/null)"})
+
+  LC_ALL=C apt list --installed 2>/dev/null |
+    awk -F '[/ ]' -v held="${(j: :)held}" '
+      BEGIN {
+        n = split(held, h, " ")
+        for (i = 1; i <= n; i++) { sub(/:.*/, "", h[i]); skip[h[i]] = 1 }
+      }
+      / \[installed,local\]$/ {
+        name = $1
+        sub(/:.*/, "", name)
+        if (name in skip || seen[name]++) next
+        if (name ~ /^linux-.*-[0-9]+\.[0-9]+\.[0-9]+-[0-9]+/) next
+        print name, $3
+      }
+    '
+}
+
+
+# One line under the row: how many, and up to three examples. They are
+# source packages, so postgresql-18 stands for its server, client and
+# libpq; the ones with the most packages first, one per name stem
+# (postgresql-18 or postgresql-common, not both). --verbose streams
+# every package with its version.
+_apt_stranded_report() {
+  local -a lines names ranked examples
+  local -A per seen counted
+  local line pkg src stem more=""
+
+  lines=(${(f)"$(_apt_stranded)"})
+  (( $#lines )) || return 0
+  names=(${lines%% *})
+
+  (( _UUA_VERBOSE )) && print -rl -- $lines | _verbose_filter apt-local
+
+  # Without dpkg-query, each package stands for itself. A package
+  # installed for two architectures has a line for each; it counts once.
+  for line in ${(f)"$(dpkg-query -W -f='${Package} ${source:Package}\n' -- $names 2>/dev/null)"}; do
+    pkg="${line%% *}" src="${line#* }"
+    [[ -n "$pkg" && -n "$src" && "$src" != "$line" ]] || continue
+    (( ${+counted[$pkg]} )) && continue
+
+    counted[$pkg]=1
+    per[$src]=$(( ${per[$src]:-0} + 1 ))
+  done
+
+  if (( ! $#per )); then
+    for src in $names; do
+      per[$src]=1
+    done
+  fi
+
+  ranked=(${(f)"$(for src in ${(k)per}; do print -r -- "$per[$src] $src"; done |
+    LC_ALL=C sort -k1,1nr -k2,2)"})
+
+  for src in ${ranked#* }; do
+    stem="${src%%[-.0-9]*}"
+    [[ -n "$stem" ]] || stem="$src"
+    (( ${+seen[$stem]} )) && continue
+
+    seen[$stem]=1
+    examples+=("$src")
+    (( $#examples == 3 )) && break
+  done
+
+  (( $#per > $#examples )) && more=", ..."
+
+  _sub warn "$#names package(s) get no updates: ${(j:, :)examples}$more"
+}
+
+
 # When the reboot flag was last written, into REPLY; empty when there is
 # none. Packages write it afresh each time they ask for a reboot, and it
 # stays until the next boot.
@@ -1504,6 +1589,8 @@ _step_apt() {
       _mark_uptodate
     fi
 
+    _activity "checking package sources"
+    _apt_stranded_report
     _apt_prune "" "$unused"
 
     return 0
@@ -1553,6 +1640,9 @@ _step_apt() {
     _mark_updated
   fi
 
+  # After the upgrade, which may have moved a package back onto a source.
+  _activity "checking package sources"
+  _apt_stranded_report
   _apt_prune "$log-autoremove.log" "$unused"
 
   _reboot_stamp
@@ -2906,7 +2996,7 @@ _step_omz_plugins() {
   for dir in $repos; do
     name="${dir:t}"
     [[ "${dir:h:t}" == themes ]] && name+=" (theme)"
-    plog="$log-${dir:t}.log"
+    plog="$log-${dir:h:t}-${dir:t}.log"
 
     _phase $(( 1.0 * i / $#repos )) $(( 1.0 * (i + 1) / $#repos )) 1
     (( i++ ))
@@ -3003,7 +3093,7 @@ _step_omz_plugins() {
 
   for dir in $failed; do
     _sub failed "${dir:t}"
-    _sub_tail "$log-${dir:t}.log"
+    _sub_tail "$log-${dir:h:t}-${dir:t}.log"
   done
 
   for line in $held; do
@@ -3635,6 +3725,9 @@ _plan_build() {
     _plan_add rustup rust rustup "" _step_rustup
     _plan_add rust rust rust rustup _step_rust "$_UUA_WORKER_LIMIT"
 
+    # Where the jobs find it too, so one off PATH (a cron job, say) is
+    # not taken for absent and hidden while it runs.
+    _load_rustup
     _tool_owner rustup
     _UUA_J_OWNER[rustup]="$REPLY"
 
@@ -3656,6 +3749,7 @@ _plan_build() {
     _plan_add python python python uv _step_python "$_UUA_WORKER_LIMIT"
     _plan_add uv-tools python "uv tools" uv _step_uv_tools "$_UUA_WORKER_LIMIT"
 
+    _load_uv
     _uv_owner
     _UUA_J_OWNER[uv]="$REPLY"
 
@@ -4922,6 +5016,15 @@ How it runs:
   group (apt, node, bun, rust, python, zsh, AI CLIs), under a bar for
   the whole run; the last frame stays, with the details. Elsewhere each
   job prints once, when it finishes.
+
+APT:
+  Refreshes the package lists, then "apt-get upgrade --with-new-pkgs",
+  unattended. Installed packages whose version no enabled source has
+  are counted, with a few examples (--verbose lists them all): nothing
+  updates them. A release upgrade that disabled a third-party source
+  leaves them, and so do a removed PPA and a .deb installed by hand. A
+  package held with "apt-mark hold" is left out. --check looks at the
+  lists on disk.
 
 AI CLIs:
   A tool whose executable apt owns is left to apt. Pi's extension

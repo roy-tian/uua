@@ -49,6 +49,12 @@ stub() {
 }
 
 
+# The real apt and apt-mark would read this machine's packages: every
+# package is in a source and none is held, unless a test says otherwise.
+stub apt 'exit 0'
+stub apt-mark 'exit 0'
+
+
 # ── Version comparison ──────────────────────────────────────
 
 needs() {
@@ -1377,6 +1383,76 @@ expect "apt prune-only check: nothing removed" no \
 _UUA_CHECK_ONLY=0
 
 rm -f "$TMP/bin/apt-get" "$TMP/bin/sudo"
+
+# Installed packages whose version no enabled source has get no updates,
+# so the APT job counts them on one line, with up to three examples:
+# source packages, the ones with the most packages first, one per name
+# stem. A held one is left out, and apt's marker, which it translates,
+# is read in the C locale. --verbose lists every package.
+stub apt '[ "$LC_ALL" = C ] && mark=installed,local || mark="已安装，本地"
+echo "Listing..."
+for p in python3.14 libpython3.14 libpython3.14-stdlib postgresql-18 libpq5 \
+  postgresql-common docker-ce docker-ce-cli gh mvs; do
+  echo "$p/now 1.0 amd64 [$mark]"
+done
+echo "linux-image-6.8.0-40-generic/now 6.8.0-40.40 amd64 [$mark]"
+echo "bash/resolute,now 5.3-1 amd64 [installed]"
+echo "zsh/resolute,now 5.9-8 amd64 [installed,upgradable to: 5.9-9]"'
+stub apt-mark '[ "$1" = showhold ] && echo mvs:i386'
+stub dpkg-query 'for p; do case $p in
+  -*) ;;
+  python3.14|libpython3.14*) echo "$p python3.14" ;;
+  postgresql-18|libpq5) echo "$p postgresql-18" ;;
+  docker-ce*) echo "$p docker-ce" ;;
+  *) echo "$p $p" ;;
+esac; done'
+rehash
+
+expect "stranded: one line, three examples" \
+  "   ⚠ 9 package(s) get no updates: python3.14, docker-ce, postgresql-18, ..." \
+  "$(_apt_stranded_report)"
+
+out="$(_UUA_VERBOSE=1; _apt_stranded_report)"
+expect "stranded: verbose lists every package" 9 \
+  "$(print -r -- "$out" | grep -c '^   \[apt-local\] ')"
+expect "stranded: verbose, with the version" yes "$(has "$out" "   [apt-local] libpq5 1.0")"
+expect "stranded: verbose, not the held one" no "$(has "$out" "mvs")"
+expect "stranded: verbose, not an old kernel" no "$(has "$out" "linux-image")"
+expect "stranded: verbose, the line still there" yes "$(has "$out" "⚠ 9 package(s) get no updates")"
+
+# Fewer than three, no ellipsis; without dpkg-query, the packages'
+# own names.
+stub apt 'echo "docker-ce/now 1.0 amd64 [installed,local]"
+echo "gh/now 2.0 amd64 [installed,local]"'
+expect "stranded: all of them named" \
+  "   ⚠ 2 package(s) get no updates: docker-ce, gh" "$(_apt_stranded_report)"
+
+stub dpkg-query 'exit 1'
+stub apt 'for p in docker-ce docker-ce-cli libpq5; do echo "$p/now 1.0 amd64 [installed,local]"; done'
+expect "stranded: package names without dpkg-query" \
+  "   ⚠ 3 package(s) get no updates: docker-ce, libpq5, ..." "$(_apt_stranded_report)"
+
+# In the job, after the upgrade and in check mode alike, under a row
+# that still says what the upgrade did.
+stub apt 'echo "docker-ce/now 1.0 amd64 [installed,local]"'
+stub sudo '[ "$1" = -n ] && shift; [ "$1" = true ] && exit 0; exec "$@"'
+stub apt-get 'exit 0'
+
+out="$(job_run _step_apt)"
+expect "stranded: after the upgrade" yes "$(has "$out" "⚠ 1 package(s) get no updates")"
+expect "stranded: the row unchanged" yes "$(has "$out" "✓ up to date")"
+expect "stranded: counted up to date" "counts:1 0 0 0" "${${(f)out}[-1]}"
+
+out="$(_UUA_CHECK_ONLY=1; job_run _step_apt)"
+expect "stranded: in check mode" yes "$(has "$out" "⚠ 1 package(s) get no updates")"
+
+stub apt 'exit 0'
+out="$(job_run _step_apt)"
+expect "stranded: none, nothing said" no "$(has "$out" "get no updates")"
+
+stub apt-mark 'exit 0'
+rm -f "$TMP/bin/apt-get" "$TMP/bin/sudo" "$TMP/bin/dpkg-query"
+rehash
 
 # The Codex prune job: old standalone releases go without an update.
 export CODEX_HOME="$TMP/codex-prune"
