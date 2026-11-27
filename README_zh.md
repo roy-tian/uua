@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-一条命令并行更新 APT 软件包、Node.js、npm、Bun、npm/bun 全局包、Rust 工具链、uv 及其管理的 Python 版本与工具，以及常用 AI 编程 CLI。
+一条命令并行更新 APT 软件包、Node.js、npm、Bun、npm/bun 全局包、Rust 工具链、uv 及其管理的 Python 版本与工具、Oh My Zsh 及其插件，以及常用 AI 编程 CLI。
 
 ![UUA 运行演示](assets/demo.svg)
 
@@ -12,6 +12,7 @@
 - **Node.js 与 Bun**：通过 `nvm` 更新最新 Node.js LTS（保留手动固定的 `default` 别名）、`npm`、`bun` 以及全局包（`npm -g`、`bun -g`）
 - **Rust**：`rustup` 及其管理的工具链（`stable`、`beta`、`nightly` 等；固定版本的工具链与 `cargo install` 二进制文件保持不变）
 - **Python**：`uv` 本身（仅对官方独立安装脚本装的 uv 执行自更新；通过 pip、pipx 等包管理器安装的 uv 交由对应工具更新）、uv 安装的 CPython 版本（`uv python upgrade`，升级到最新补丁版本）以及通过 `uv tool` 安装的工具（`uv tool upgrade --all`，遵循安装时的版本约束）
+- **Zsh**：Oh My Zsh（使用其自带的升级脚本）以及通过 git 克隆到其 custom 目录的插件与主题，逐个快进到远端分支（固定在某个版本、有本地改动或自有提交的克隆保持不动）
 - **AI 编程 CLI**：Claude Code（`claude`）、Codex（`codex`）、Antigravity（`agy`）、OpenCode（`opencode`）、Pi（`pi` 及其扩展）
 
 未安装的工具会自动静默跳过。互不依赖的任务会并行执行，并在终端实时展示进度面板（管道或日志环境下则按任务逐行输出）。仅在运行 APT 分组时（`--check` 除外）才会在启动前提示输入一次 `sudo` 密码。
@@ -52,6 +53,7 @@ uua --apt           # 仅更新 APT 软件包
 uua --node          # 仅更新 node、npm、bun 及全局包
 uua --rust          # 仅更新 rustup 与 Rust 工具链
 uua --python        # 仅更新 uv 及其管理的 Python 版本与工具
+uua --zsh           # 仅更新 Oh My Zsh 及其插件
 uua --ai            # 仅更新 AI 编程 CLI
 uua --verbose       # 在进度面板上方实时输出各命令日志
 uua --keep-logs     # 保留本次运行日志于 ~/.local/state/uua/（失败时默认保留）
@@ -78,10 +80,11 @@ uua --help          # 查看完整选项与详细说明
 ```sh
 make link        # 将 ./uua 软链接至 ~/.local/bin/uua
 make demo        # 在模拟环境中演示实时面板（可设 SPEED=0.5 加快播放）
+make demo-svg    # 基于同一模拟环境重新录制 assets/demo.svg
 make test        # 运行语法检查与离线测试套件
 ```
 
-运行 `make demo` 与 `make test` 需确保 `node` 在 `PATH` 中。
+运行 `make demo`、`make demo-svg` 与 `make test` 需确保 `node` 和 `git` 在 `PATH` 中。`make demo-svg` 还需要 [uv](https://docs.astral.sh/uv/)（由它安装所需的 Python 包），并会在首次运行时下载字体（19 MB，缓存在 `~/.cache/uua`）。
 
 ## 许可证
 

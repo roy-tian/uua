@@ -4,10 +4,10 @@
 #
 # Updates APT packages, Node.js (through nvm), npm, Bun, the global
 # npm/bun packages, rustup with the Rust toolchains it manages, uv with
-# the Python versions and tools it manages and a set of AI coding CLIs
-# in one run. Every step is a job that starts the moment the jobs it
-# builds on have finished, so everything that can run at the same time
-# does:
+# the Python versions and tools it manages, Oh My Zsh with the plugins
+# cloned into it and a set of AI coding CLIs in one run. Every step is
+# a job that starts the moment the jobs it builds on have finished, so
+# everything that can run at the same time does:
 #
 #   apt ─────────────────────────→ AI CLIs installed by apt
 #   node ─→ npm ─→ npm -g
@@ -17,6 +17,7 @@
 #   rustup (after apt, when apt installed it) ─→ rust toolchains
 #   uv (after apt, when apt installed it) ─→ python versions
 #                                         └─→ uv tools
+#   oh-my-zsh, omz plugins, from the start
 #   AI CLIs with installers of their own, from the start
 #
 # The registry and release queries all go out first, while the sudo
@@ -47,12 +48,14 @@ _UUA_KEEP_LOGS=0
 _UUA_NO_COLOR=0
 _UUA_VERBOSE=0
 
-# Group filters: --apt / --node / --rust / --python / --ai select the
-# group(s) to run; _UUA_FILTERED marks that at least one was given.
+# Group filters: --apt / --node / --rust / --python / --zsh / --ai
+# select the group(s) to run; _UUA_FILTERED marks that at least one was
+# given.
 _UUA_WANT_APT=0
 _UUA_WANT_NODE=0
 _UUA_WANT_RUST=0
 _UUA_WANT_PYTHON=0
+_UUA_WANT_ZSH=0
 _UUA_WANT_AI=0
 _UUA_FILTERED=0
 
@@ -122,14 +125,15 @@ _init_colors() {
         total  $'\033[38;5;45m'   system $'\033[38;5;214m'
         node   $'\033[38;5;77m'   bun    $'\033[38;5;211m'
         rust   $'\033[38;5;166m'  python $'\033[38;5;68m'
-        ai     $'\033[38;5;141m'  failed $'\033[38;5;203m'
-        track  $'\033[38;5;240m'
+        zsh    $'\033[38;5;180m'  ai     $'\033[38;5;141m'
+        failed $'\033[38;5;203m'  track  $'\033[38;5;240m'
       )
     else
       _UUA_GC=(
         total  $'\033[96m'  system $'\033[93m'  node  $'\033[92m'
         bun    $'\033[95m'  rust   $'\033[31m'  python $'\033[34m'
-        ai     $'\033[94m'  failed $'\033[91m'  track  $'\033[90m'
+        zsh    $'\033[33m'  ai     $'\033[94m'  failed $'\033[91m'
+        track  $'\033[90m'
       )
     fi
   else
@@ -2699,6 +2703,318 @@ _step_uv_tools() {
 
 
 # ─────────────────────────────────────────────────────────────
+# Jobs: Oh My Zsh
+# ─────────────────────────────────────────────────────────────
+
+# Oh My Zsh's directory, into REPLY: $ZSH as the invoking shell exports
+# it, or where its installer puts it. True when Oh My Zsh is there.
+_omz_dir() {
+  REPLY="${ZSH:-$HOME/.oh-my-zsh}"
+  [[ -f "$REPLY/oh-my-zsh.sh" ]]
+}
+
+
+# Runs "$@" (git, or a script that runs it) for the checkout in $1
+# without prompts: a job has nobody to type a password or passphrase,
+# so git must fail rather than wait for one. ssh goes into batch mode
+# unless the environment or the checkout chose its command.
+_git_quiet() {
+  local dir="$1"
+  local -x GIT_TERMINAL_PROMPT=0
+
+  shift
+
+  if [[ -z "${GIT_SSH_COMMAND:-}" && -z "$(git -C "$dir" config core.sshCommand 2>/dev/null)" ]]; then
+    local -x GIT_SSH_COMMAND="ssh -o BatchMode=yes"
+  fi
+
+  "$@"
+}
+
+
+# Why the git checkout in $1 is not simply brought up to its remote
+# branch, into REPLY; false when nothing stands in the way. A detached
+# checkout is pinned (to a release, say), and changes of its own, which
+# a fast-forward could clash with, are the user's.
+_git_held() {
+  REPLY=""
+
+  if ! git -C "$1" symbolic-ref -q HEAD >/dev/null 2>&1; then
+    REPLY="pinned at $(git -C "$1" rev-parse --short HEAD 2>/dev/null)"
+  elif ! git -C "$1" rev-parse -q --verify '@{upstream}' >/dev/null 2>&1; then
+    REPLY="its branch follows no remote branch"
+  elif [[ -n "$(git -C "$1" status --porcelain --untracked-files=no 2>/dev/null)" ]]; then
+    REPLY="has local changes"
+  fi
+
+  [[ -n "$REPLY" ]]
+}
+
+
+# The commit remote $2 has for branch ref $3 of the checkout in $1, asked
+# of the remote: nothing is fetched, so --check changes nothing.
+_git_remote_commit() {
+  local out
+
+  out="$(_git_quiet "$1" git -C "$1" ls-remote --exit-code "$2" "$3")" || return 1
+  out="${out%%[[:space:]]*}"
+  [[ ${#out} -ge 40 && "$out" != *[^0-9a-f]* ]] || return 1
+
+  print -r -- "$out"
+}
+
+
+# The same for the remote branch the branch checked out in $1 follows.
+_git_upstream_commit() {
+  local branch
+
+  branch="$(git -C "$1" symbolic-ref -q --short HEAD)" || return 1
+
+  _git_remote_commit "$1" \
+    "$(git -C "$1" config "branch.$branch.remote")" \
+    "$(git -C "$1" config "branch.$branch.merge")"
+}
+
+
+# Whether checkout $1 at commit $2 is behind commit $3 of its remote,
+# into REPLY: "current" (the same, or $3 already in its history),
+# "behind" with the number of commits after it when $3 is known here,
+# "behind" alone when it is not, or "diverged".
+_git_compare() {
+  local dir="$1" here="$2" there="$3"
+
+  REPLY=current
+  [[ "$here" == "$there" ]] && return 0
+
+  if ! git -C "$dir" cat-file -e "$there^{commit}" 2>/dev/null; then
+    REPLY=behind
+  elif git -C "$dir" merge-base --is-ancestor "$there" "$here" 2>/dev/null; then
+    REPLY=current
+  elif git -C "$dir" merge-base --is-ancestor "$here" "$there" 2>/dev/null; then
+    REPLY="behind $(git -C "$dir" rev-list --count "$here..$there" 2>/dev/null)"
+  else
+    REPLY=diverged
+  fi
+}
+
+
+_step_omz() {
+  local log="$_UUA_RUN_DIR/omz"
+  local dir remote branch old new n
+
+  if ! _omz_dir; then
+    _row absent "oh-my-zsh not installed"
+    return 0
+  fi
+
+  dir="$REPLY"
+
+  # A copy that is not a git checkout, or one this user cannot write
+  # (a system package's), is not Oh My Zsh's own to update.
+  if [[ ! -e "$dir/.git" || ! -f "$dir/tools/upgrade.sh" ]]; then
+    _row ok "not a git checkout; left alone"
+    _mark_uptodate
+    return 0
+  fi
+
+  if [[ ! -w "$dir" ]]; then
+    _row ok "not writable here; left to whoever installed it"
+    _mark_uptodate
+    return 0
+  fi
+
+  command -v git >/dev/null 2>&1 ||
+    { _step_error "git is needed to update Oh My Zsh"; return }
+
+  # The remote and branch its upgrade script follows.
+  remote="$(git -C "$dir" config --local oh-my-zsh.remote 2>/dev/null)"
+  branch="$(git -C "$dir" config --local oh-my-zsh.branch 2>/dev/null)"
+  remote="${remote:-origin}" branch="${branch:-master}"
+
+  old="$(git -C "$dir" rev-parse -q --verify "refs/heads/$branch" 2>/dev/null)" ||
+    { _step_error "no $branch branch in $dir"; return }
+
+  if (( _UUA_CHECK_ONLY )); then
+    _phase 0 0.95 1
+    _run_task "checking the latest commit" "$log-check.log" "$_UUA_QUERY_LIMIT" \
+      _git_remote_commit "$dir" "$remote" "refs/heads/$branch" ||
+      { _step_error "unable to reach its remote" "$log-check.log"; return }
+
+    new="$(<"$log-check.log")"
+    _git_compare "$dir" "$old" "$new"
+
+    if [[ "$REPLY" == current ]]; then
+      _row ok "${old[1,7]} · up to date"
+      _mark_uptodate
+    else
+      _row available "${old[1,7]} → ${new[1,7]} · update available"
+      [[ "$REPLY" == "behind "<-> ]] && _sub note "${REPLY#behind } commit(s)"
+      _mark_available
+    fi
+
+    return 0
+  fi
+
+  # Its own upgrade script, which keeps local edits aside while it
+  # rebases and leaves the checkout on the branch it was on.
+  _phase 0 0.95 3
+  _run_task "updating" "$log-upgrade.log" "$_UUA_INSTALL_LIMIT" \
+    _git_quiet "$dir" env ZSH="$dir" zsh -f "$dir/tools/upgrade.sh" -v minimal ||
+    { _step_error "update failed" "$log-upgrade.log"; return }
+
+  new="$(git -C "$dir" rev-parse -q --verify "refs/heads/$branch" 2>/dev/null)"
+
+  if [[ -z "$new" || "$new" == "$old" ]]; then
+    _row ok "${old[1,7]} · up to date"
+    _mark_uptodate
+    return 0
+  fi
+
+  n="$(git -C "$dir" rev-list --count "$old..$new" 2>/dev/null)"
+  _row updated "${old[1,7]} → ${new[1,7]} · upgraded"
+  [[ -n "$n" ]] && _sub note "$n commit(s)"
+  _mark_updated
+}
+
+
+# The plugins and themes cloned with git into Oh My Zsh's custom
+# directory ($ZSH_CUSTOM when the invoking shell exports it), each
+# fast-forwarded to its remote branch; its own name stands for it in
+# the logs.
+_step_omz_plugins() {
+  local log="$_UUA_RUN_DIR/omz-plugins"
+  local custom dir name plog old new line
+  local -a repos moved held failed
+  local -i i=0
+
+  if ! _omz_dir; then
+    _row absent "oh-my-zsh not installed"
+    return 0
+  fi
+
+  custom="${ZSH_CUSTOM:-$REPLY/custom}"
+  repos=("$custom"/{plugins,themes}/*/.git(N:h))
+
+  if (( ! $#repos )); then
+    _row absent "no plugins cloned with git"
+    return 0
+  fi
+
+  command -v git >/dev/null 2>&1 ||
+    { _step_error "git is needed to update the plugins"; return }
+
+  for dir in $repos; do
+    name="${dir:t}"
+    [[ "${dir:h:t}" == themes ]] && name+=" (theme)"
+    plog="$log-${dir:t}.log"
+
+    _phase $(( 1.0 * i / $#repos )) $(( 1.0 * (i + 1) / $#repos )) 1
+    (( i++ ))
+
+    if _git_held "$dir"; then
+      held+=("$name: $REPLY; left alone")
+      continue
+    fi
+
+    old="$(git -C "$dir" rev-parse HEAD)"
+
+    if (( _UUA_CHECK_ONLY )); then
+      if ! _run_task "checking $name" "$plog" "$_UUA_QUERY_LIMIT" \
+        _git_upstream_commit "$dir"
+      then
+        failed+=("$dir")
+        continue
+      fi
+
+      new="$(<"$plog")"
+    else
+      if ! _run_task "fetching $name" "$plog" "$_UUA_QUERY_LIMIT" \
+        _git_quiet "$dir" git -C "$dir" fetch --quiet
+      then
+        failed+=("$dir")
+        continue
+      fi
+
+      new="$(git -C "$dir" rev-parse '@{upstream}')"
+    fi
+
+    _git_compare "$dir" "$old" "$new"
+
+    # A remote commit this checkout has not fetched says nothing about
+    # commits of its own; the remote branch as last fetched does.
+    if [[ "$REPLY" == behind ]] &&
+      (( $(git -C "$dir" rev-list --count '@{upstream}..HEAD' 2>/dev/null || print 0) > 0 ))
+    then
+      REPLY=diverged
+    fi
+
+    case "$REPLY" in
+      current)
+        continue
+        ;;
+
+      diverged)
+        held+=("$name: has commits of its own; left alone")
+        continue
+        ;;
+    esac
+
+    line="$name ${old[1,7]} → ${new[1,7]}"
+    [[ "$REPLY" == "behind "<-> ]] && line+=" (${REPLY#behind } commit(s))"
+
+    if (( ! _UUA_CHECK_ONLY )) &&
+      ! git -C "$dir" merge --ff-only --quiet "$new" >>"$plog" 2>>"$plog.err"
+    then
+      failed+=("$dir")
+      continue
+    fi
+
+    moved+=("$line")
+  done
+
+  if (( $#failed )); then
+    if (( _UUA_CHECK_ONLY )); then
+      _row failed "unable to check $#failed of $#repos"
+    else
+      _row failed "unable to update $#failed of $#repos"
+    fi
+
+    _mark_failed
+  elif (( $#moved )); then
+    if (( _UUA_CHECK_ONLY )); then
+      _row available "$#moved update(s) available"
+      _mark_available
+    else
+      _row updated "$#moved plugin(s) upgraded"
+      _mark_updated
+    fi
+  else
+    _row ok "up to date"
+    _mark_uptodate
+  fi
+
+  for line in $moved; do
+    if (( _UUA_CHECK_ONLY )); then
+      _sub available "$line"
+    else
+      _sub updated "$line"
+    fi
+  done
+
+  for dir in $failed; do
+    _sub failed "${dir:t}"
+    _sub_tail "$log-${dir:t}.log"
+  done
+
+  for line in $held; do
+    _sub note "$line"
+  done
+
+  return 0
+}
+
+
+# ─────────────────────────────────────────────────────────────
 # Jobs: global packages
 # ─────────────────────────────────────────────────────────────
 
@@ -3256,8 +3572,9 @@ _plan_build() {
   # nothing needs, the old Node.js releases and the old releases of an
   # AI CLI with an installer of its own. Nothing waits for anything.
   # The Rust group, whose toolchains are never removed, plans nothing
-  # at all, and neither does the Python group: uv keeps the patch
-  # releases it replaced because environments may still use them.
+  # at all, and neither does the Python group (uv keeps the patch
+  # releases it replaced because environments may still use them) or
+  # the zsh group, which has nothing old to remove.
   if (( _UUA_PRUNE_ONLY )); then
     # The apt job keeps its key: the stop handling that waits for dpkg
     # to finish safely must cover autoremove too.
@@ -3347,6 +3664,15 @@ _plan_build() {
     _UUA_J_OWNER[uv-tools]="$REPLY"
 
     [[ "$REPLY" == apt ]] && _UUA_J_DEPS[uv]=apt
+  fi
+
+  # Oh My Zsh and the plugins in its custom directory are separate
+  # checkouts: nothing waits for anything.
+  if _group_enabled _UUA_WANT_ZSH; then
+    _plan_add omz zsh oh-my-zsh "" _step_omz
+    _plan_add omz-plugins zsh "omz plugins" "" _step_omz_plugins "$_UUA_WORKER_LIMIT"
+
+    _omz_dir || _UUA_J_OWNER[omz]=absent _UUA_J_OWNER[omz-plugins]=absent
   fi
 
   if _group_enabled _UUA_WANT_AI; then
@@ -4392,7 +4718,8 @@ _board_end() {
 # not have, or nothing of its kind (no Rust toolchains, no Python
 # versions or tools from uv, no global packages). Hidden from the board
 # and the printout, and never counted. The plan's owner resolution
-# knows it for the AI CLIs, rustup and uv before the job even runs;
+# knows it for the AI CLIs, rustup, uv and Oh My Zsh before the job
+# even runs;
 # every other job says so in its row once it has reported.
 _job_hidden() {
   local key="$1"
@@ -4532,8 +4859,8 @@ UUA $UUA_VERSION — Universal Update All
 
 Updates APT packages, Node.js (through nvm), npm, Bun, the global
 npm/bun packages, rustup with the Rust toolchains it manages, uv with
-the Python versions and tools it manages and a set of AI coding CLIs
-in one run.
+the Python versions and tools it manages, Oh My Zsh with the plugins
+cloned into it and a set of AI coding CLIs in one run.
 
 Usage: uua [options]
 
@@ -4546,15 +4873,17 @@ Options:
                 the current one, and APT packages nothing needs. A
                 release a running process uses is kept.
   --prune-only  Only that removal; nothing is updated or installed.
-                Takes the same group flags; the Rust and Python groups
-                have nothing to prune. With --check it reports what
-                would go.
+                Takes the same group flags; the Rust, Python and zsh
+                groups have nothing to prune. With --check it reports
+                what would go.
   --apt         Only the APT group
   --node        Only the Node.js group: node, npm, bun and the global
                 npm/bun packages
   --rust        Only the Rust group: rustup and the toolchains it manages
   --python      Only the Python group: uv, the Python versions it
                 manages and the tools it installed
+  --zsh         Only the zsh group: Oh My Zsh and the plugins and
+                themes cloned into its custom directory
   --ai          Only the AI CLI group
   --verbose     Show the output of every command as it runs, each line
                 prefixed with the log it comes from ("[npm-install]",
@@ -4576,6 +4905,7 @@ How it runs:
     bun → bun globals (after node too: it looks packages up with npm)
     rustup → rust toolchains (after apt too, when apt installed rustup)
     uv → python versions, uv tools (after apt too, when apt installed uv)
+    oh-my-zsh, omz plugins
     AI CLIs (${(j:, :)labels}):
       from the start when they update themselves; after apt, npm or bun
       when that package manager installed them
@@ -4589,9 +4919,9 @@ How it runs:
 
   On a terminal a live board shows each job's state, what it is doing
   and the latest line of its log, and a progress bar in the color of its
-  group (apt, node, bun, rust, python, AI CLIs), under a bar for the
-  whole run; the last frame stays, with the details. Elsewhere each job
-  prints once, when it finishes.
+  group (apt, node, bun, rust, python, zsh, AI CLIs), under a bar for
+  the whole run; the last frame stays, with the details. Elsewhere each
+  job prints once, when it finishes.
 
 AI CLIs:
   A tool whose executable apt owns is left to apt. Pi's extension
@@ -4627,6 +4957,16 @@ Python:
   shown beside it, unless it is pinned to one release ("==1.2.3") or
   installed from a URL, git or a path.
 
+Zsh:
+  Updates Oh My Zsh with its own upgrade script, and fast-forwards
+  every plugin and theme cloned with git into its custom directory to
+  its remote branch. A clone that is detached (pinned to a release),
+  follows no remote branch, or has changes or commits of its own is
+  left alone and named. \$ZSH and \$ZSH_CUSTOM are read from the
+  environment, falling back to ~/.oh-my-zsh and its custom directory.
+  git never prompts: a repository that wants a password fails. --check
+  asks each remote where its branch is, and fetches nothing.
+
 Global packages:
   Every npm -g and bun -g package installed from a registry, except
   the ones the jobs above own. Linked, local and git packages are left
@@ -4638,8 +4978,8 @@ Removal:
   with no updates around it.
 
 Time limits:
-  ${_UUA_QUERY_LIMIT}s per version query, $(( _UUA_INSTALL_LIMIT / 60 ))min per install, $(( _UUA_WORKER_LIMIT / 60 ))min per AI CLI, Rust or
-  Python update. APT has none: Ctrl-C cancels downloads, but waits for
+  ${_UUA_QUERY_LIMIT}s per version query, $(( _UUA_INSTALL_LIMIT / 60 ))min per install, $(( _UUA_WORKER_LIMIT / 60 ))min per AI CLI, Rust,
+  Python or plugin update. APT has none: Ctrl-C cancels downloads, but waits for
   dpkg to stop safely if installation has already started.
 
 Logs:
@@ -4740,6 +5080,7 @@ main() {
       --node)      _UUA_WANT_NODE=1 _UUA_FILTERED=1 ;;
       --rust)      _UUA_WANT_RUST=1 _UUA_FILTERED=1 ;;
       --python)    _UUA_WANT_PYTHON=1 _UUA_FILTERED=1 ;;
+      --zsh)       _UUA_WANT_ZSH=1 _UUA_FILTERED=1 ;;
       --ai)        _UUA_WANT_AI=1 _UUA_FILTERED=1 ;;
 
       --version)
@@ -4834,7 +5175,7 @@ main() {
   # A prune-only run whose groups have nothing to prune (only --rust,
   # say) would show an empty board; say so instead.
   if (( _UUA_PRUNE_ONLY && $#_UUA_PLAN == 0 )); then
-    _info "Nothing to prune for the selected groups (Rust toolchains and uv's Python versions are never removed)"
+    _info "Nothing to prune for the selected groups: only APT, Node.js and Codex have old releases to remove"
     return 0
   fi
 

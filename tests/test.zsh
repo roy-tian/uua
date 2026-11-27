@@ -1049,6 +1049,222 @@ HOME="$uv_saved[1]"
 unset uv_saved
 
 
+# ── Oh My Zsh ───────────────────────────────────────────────
+
+# Real git, on repositories under $TMP: a bare "remote" each, with a
+# working clone that commits to it. No git configuration of the
+# machine's reaches them.
+omz_saved=("${ZSH-}" "${ZSH_CUSTOM-}")
+unset ZSH_CUSTOM
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com
+export GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com
+G="$TMP/git"
+mkdir -p "$G"
+
+# remote <name>: a remote with one commit, and a working clone of it.
+remote() {
+  git init -q --bare -b master "$G/$1.git"
+  git clone -q "$G/$1.git" "$G/$1.work" 2>/dev/null
+  print one >"$G/$1.work/file"
+  git -C "$G/$1.work" add file
+  git -C "$G/$1.work" commit -qm one
+  git -C "$G/$1.work" push -q origin master 2>/dev/null
+}
+
+# advance <name> [n]: n more commits on the remote.
+advance() {
+  local i
+
+  for i in {1..${2:-1}}; do
+    print "$i" >>"$G/$1.work/file"
+    git -C "$G/$1.work" commit -qam "commit $i"
+  done
+
+  git -C "$G/$1.work" push -q origin master 2>/dev/null
+}
+
+head_of() {
+  git -C "$1" rev-parse HEAD
+}
+
+# Oh My Zsh: its own checkout, with an upgrade script that pulls.
+remote omz
+cat >"$G/omz.work/oh-my-zsh.sh" <<'EOF'
+# oh-my-zsh
+EOF
+mkdir -p "$G/omz.work/tools"
+cat >"$G/omz.work/tools/upgrade.sh" <<EOF
+cd "\$ZSH" || exit 1
+[ -f "$TMP/omz-fail" ] && { echo 'There was an error updating. Try again later?'; exit 1; }
+echo "Updating Oh My Zsh (\$*)"
+git pull --quiet --rebase origin master
+EOF
+git -C "$G/omz.work" add oh-my-zsh.sh tools/upgrade.sh
+git -C "$G/omz.work" commit -qm "oh my zsh"
+git -C "$G/omz.work" push -q origin master 2>/dev/null
+
+ZSH="$TMP/omz"
+git clone -q "$G/omz.git" "$ZSH" 2>/dev/null
+mkdir -p "$ZSH/custom/plugins/example" "$ZSH/custom/themes"
+
+# The plugins: one behind its remote by two commits, one current, one
+# pinned, one with local changes, one with a commit of its own, and a
+# theme behind by one. "example" is no git checkout at all.
+for p in behind current pinned dirty diverged theme; do
+  remote "$p"
+done
+
+for p in behind current pinned dirty diverged; do
+  git clone -q "$G/$p.git" "$ZSH/custom/plugins/$p" 2>/dev/null
+done
+git clone -q "$G/theme.git" "$ZSH/custom/themes/theme" 2>/dev/null
+
+git -C "$ZSH/custom/plugins/pinned" checkout -q --detach
+print local >>"$ZSH/custom/plugins/dirty/file"
+print own >"$ZSH/custom/plugins/diverged/mine"
+git -C "$ZSH/custom/plugins/diverged" add mine
+git -C "$ZSH/custom/plugins/diverged" commit -qm mine
+
+advance behind 2
+advance theme
+advance pinned
+advance dirty
+advance diverged
+
+# git asks nobody for a password: a prompt is off, and ssh is in batch
+# mode unless something else chose the ssh command.
+expect "git quiet: no terminal prompt" "GIT_TERMINAL_PROMPT=0" \
+  "$(_git_quiet "$ZSH" env | grep '^GIT_TERMINAL_PROMPT=')"
+expect "git quiet: ssh in batch mode" "GIT_SSH_COMMAND=ssh -o BatchMode=yes" \
+  "$(_git_quiet "$ZSH" env | grep '^GIT_SSH_COMMAND=')"
+git -C "$ZSH/custom/plugins/current" config core.sshCommand "ssh -i key"
+expect "git quiet: a chosen ssh command kept" "" \
+  "$(_git_quiet "$ZSH/custom/plugins/current" env | grep '^GIT_SSH_COMMAND=')"
+git -C "$ZSH/custom/plugins/current" config --unset core.sshCommand
+
+# --check asks the remotes and fetches nothing.
+before_behind="$(head_of "$ZSH/custom/plugins/behind")"
+_UUA_CHECK_ONLY=1
+out="$(job_run _step_omz_plugins)"
+expect "plugins job: check mode" yes "$(has "$out" "↑ 2 update(s) available")"
+expect "plugins job: check details" yes \
+  "$(has "$out" "↑ behind ${before_behind[1,7]} → $(head_of "$G/behind.work" | cut -c1-7)")"
+expect "plugins job: a theme too" yes "$(has "$out" "↑ theme (theme) ")"
+expect "plugins job: pinned left alone" yes "$(has "$out" "· pinned: pinned at ")"
+expect "plugins job: local changes left alone" yes "$(has "$out" "· dirty: has local changes; left alone")"
+expect "plugins job: commits of its own left alone" yes \
+  "$(has "$out" "· diverged: has commits of its own; left alone")"
+expect "plugins job: current not named" no "$(has "$out" "current")"
+expect "plugins job: not git, not named" no "$(has "$out" "example")"
+expect "plugins job: check counted" "counts:0 0 1 0" "${${(f)out}[-1]}"
+expect "plugins job: check fetches nothing" "$before_behind" \
+  "$(git -C "$ZSH/custom/plugins/behind" rev-parse '@{upstream}')"
+_UUA_CHECK_ONLY=0
+
+out="$(job_run _step_omz_plugins)"
+expect "plugins job: upgraded" yes "$(has "$out" "↑ 2 plugin(s) upgraded")"
+expect "plugins job: how far" yesyes "$(has "$out" "↑ behind ${before_behind[1,7]} → ")$(has "$out" "(2 commit(s))")"
+expect "plugins job: at its remote" "$(head_of "$G/behind.work")" "$(head_of "$ZSH/custom/plugins/behind")"
+expect "plugins job: the theme at its remote" "$(head_of "$G/theme.work")" "$(head_of "$ZSH/custom/themes/theme")"
+expect "plugins job: the held ones untouched" "pinned dirty diverged" \
+  "$( for p in pinned dirty diverged; do
+        [[ "$(head_of "$ZSH/custom/plugins/$p")" != "$(head_of "$G/$p.work")" ]] && print -n "$p "
+      done | sed 's/ $//' )"
+expect "plugins job: local changes kept" yes "$(has "$(<"$ZSH/custom/plugins/dirty/file")" local)"
+expect "plugins job: still named" yes "$(has "$out" "· diverged: has commits of its own; left alone")"
+expect "plugins job: counted" "counts:0 1 0 0" "${${(f)out}[-1]}"
+
+out="$(job_run _step_omz_plugins)"
+expect "plugins job: nothing to do" yes "$(has "$out" "✓ up to date")"
+expect "plugins job: up to date counted" "counts:1 0 0 0" "${${(f)out}[-1]}"
+
+# A remote that cannot be reached is a failure, named with git's words.
+remote broken
+git clone -q "$G/broken.git" "$ZSH/custom/plugins/broken" 2>/dev/null
+git -C "$ZSH/custom/plugins/broken" remote set-url origin "$G/nowhere.git"
+
+out="$(job_run _step_omz_plugins)"
+expect "plugins job: fetch failure" yes "$(has "$out" "✗ unable to update 1 of 7")"
+expect "plugins job: which one" yes "$(has "$out" "✗ broken")"
+expect "plugins job: git's words" yes "$(has "$out" "nowhere.git")"
+expect "plugins job: failure counted" "counts:0 0 0 1" "${${(f)out}[-1]}"
+
+_UUA_CHECK_ONLY=1
+out="$(job_run _step_omz_plugins)"
+expect "plugins job: check failure" yes "$(has "$out" "✗ unable to check 1 of 7")"
+_UUA_CHECK_ONLY=0
+rm -rf "$ZSH/custom/plugins/broken"
+
+# Oh My Zsh itself, through its upgrade script, minimal and quiet.
+old_omz="$(head_of "$ZSH")"
+advance omz
+
+_UUA_CHECK_ONLY=1
+out="$(job_run _step_omz)"
+expect "omz job: check mode" yes \
+  "$(has "$out" "↑ ${old_omz[1,7]} → $(head_of "$G/omz.work" | cut -c1-7) · update available")"
+expect "omz job: check counted" "counts:0 0 1 0" "${${(f)out}[-1]}"
+expect "omz job: check changes nothing" "$old_omz" "$(head_of "$ZSH")"
+_UUA_CHECK_ONLY=0
+
+out="$(job_run _step_omz)"
+expect "omz job: upgraded" yes \
+  "$(has "$out" "↑ ${old_omz[1,7]} → $(head_of "$G/omz.work" | cut -c1-7) · upgraded")"
+expect "omz job: how far" yes "$(has "$out" "· 1 commit(s)")"
+expect "omz job: its script, minimal" yes "$(has "$(<"$_UUA_RUN_DIR/omz-upgrade.log")" "(-v minimal)")"
+expect "omz job: counted" "counts:0 1 0 0" "${${(f)out}[-1]}"
+
+out="$(job_run _step_omz)"
+expect "omz job: up to date" yes "$(has "$out" "✓ $(head_of "$ZSH" | cut -c1-7) · up to date")"
+
+_UUA_CHECK_ONLY=1
+out="$(job_run _step_omz)"
+expect "omz job: check up to date" yes "$(has "$out" "· up to date")"
+_UUA_CHECK_ONLY=0
+
+touch "$TMP/omz-fail"
+advance omz
+out="$(job_run _step_omz)"
+expect "omz job: update failure" yes "$(has "$out" "✗ update failed")"
+expect "omz job: its words" yes "$(has "$out" "There was an error updating")"
+rm -f "$TMP/omz-fail"
+
+# Not a git checkout, and not installed.
+mkdir -p "$TMP/omz-copy"
+print >"$TMP/omz-copy/oh-my-zsh.sh"
+out="$(ZSH="$TMP/omz-copy"; job_run _step_omz)"
+expect "omz job: a copy left alone" yes "$(has "$out" "✓ not a git checkout; left alone")"
+
+out="$(ZSH="$TMP/no-omz"; job_run _step_omz)"
+expect "omz job: not installed" yes "$(has "$out" "– oh-my-zsh not installed")"
+expect "omz job: absent not counted" "counts:0 0 0 0" "${${(f)out}[-1]}"
+
+out="$(ZSH="$TMP/omz-copy"; job_run _step_omz_plugins)"
+expect "plugins job: none cloned" yes "$(has "$out" "– no plugins cloned with git")"
+
+# The plan: two jobs side by side, both hidden without Oh My Zsh.
+zsh_plan() {
+  _UUA_PLAN=() _UUA_J_NAME=() _UUA_J_GROUP=() _UUA_J_DEPS=() _UUA_J_OWNER=()
+  _UUA_FILTERED=1 _UUA_WANT_ZSH=1
+  _plan_build
+}
+
+zsh_plan
+expect "plan: the zsh group's jobs" "omz omz-plugins" "$_UUA_PLAN"
+expect "plan: nothing waits" "" "$_UUA_J_DEPS[omz]$_UUA_J_DEPS[omz-plugins]"
+expect "plan: shown with Oh My Zsh" "" "$_UUA_J_OWNER[omz]$_UUA_J_OWNER[omz-plugins]"
+expect "plan: hidden without it" "absent absent" \
+  "$(ZSH="$TMP/no-omz"; zsh_plan; print -r -- "$_UUA_J_OWNER[omz] $_UUA_J_OWNER[omz-plugins]")"
+_UUA_FILTERED=0 _UUA_WANT_ZSH=0
+
+unset GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL \
+  GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL G
+if [[ -n "$omz_saved[1]" ]]; then ZSH="$omz_saved[1]"; else unset ZSH; fi
+[[ -n "$omz_saved[2]" ]] && ZSH_CUSTOM="$omz_saved[2]"
+unset omz_saved
+
+
 # ── Pruning ─────────────────────────────────────────────────
 
 export CODEX_HOME="$TMP/codex"
@@ -1206,7 +1422,7 @@ prune_plan() {
   _UUA_PLAN=() _UUA_J_NAME=() _UUA_J_GROUP=() _UUA_J_DEPS=() _UUA_J_FUNC=() _UUA_J_OWNER=()
   _UUA_PRUNE_ONLY=1 _UUA_FILTERED=1
   _UUA_WANT_APT="$1" _UUA_WANT_NODE="$2" _UUA_WANT_RUST="$3" _UUA_WANT_AI="$4"
-  _UUA_WANT_PYTHON="${5:-0}"
+  _UUA_WANT_PYTHON="${5:-0}" _UUA_WANT_ZSH="${6:-0}"
   _plan_build
 }
 
@@ -1224,13 +1440,16 @@ expect "plan: prune-only rust has nothing" 0 "$#_UUA_PLAN"
 prune_plan 0 0 0 0 1
 expect "plan: prune-only python has nothing" 0 "$#_UUA_PLAN"
 
+prune_plan 0 0 0 0 0 1
+expect "plan: prune-only zsh has nothing" 0 "$#_UUA_PLAN"
+
 prune_plan 0 0 0 1
 expect "plan: prune-only ai" "ai-codex _job_ai_prune codex" "$_UUA_PLAN[1] ${_UUA_J_FUNC[ai-codex]}"
 expect "plan: prune-only ai just codex" 1 "$#_UUA_PLAN"
 
 _UUA_PRUNE_ONLY=0 _UUA_FILTERED=0
 _UUA_WANT_APT=0 _UUA_WANT_NODE=0 _UUA_WANT_RUST=0 _UUA_WANT_AI=0
-_UUA_WANT_PYTHON=0 _UUA_PRUNE=0
+_UUA_WANT_PYTHON=0 _UUA_WANT_ZSH=0 _UUA_PRUNE=0
 
 rm -f "$TMP/bin/codex"
 unset CODEX_HOME releases
@@ -1610,7 +1829,12 @@ expect "cli: prune-only rust says so" yes \
 out="$(zsh "$ROOT/uua" --prune-only --python 2>/dev/null)"
 expect "cli: prune-only python exits clean" 0 $?
 expect "cli: prune-only python says why" yes \
-  "$(has "$out" "uv's Python versions are never removed")"
+  "$(has "$out" "only APT, Node.js and Codex have old releases to remove")"
+
+out="$(zsh "$ROOT/uua" --prune-only --zsh 2>/dev/null)"
+expect "cli: prune-only zsh exits clean" 0 $?
+expect "cli: prune-only zsh says so" yes \
+  "$(has "$out" "Nothing to prune for the selected groups")"
 
 stub claude 'echo "1.0.0 (Claude Code)"'
 stub curl 'printf 2.0.0'
@@ -1723,7 +1947,7 @@ fake_run() {
 F="$TMP/fake"
 out="$(fake_run "$F" FAKE_SPEED=0.1 zsh "$ROOT/uua" --prune)"
 expect "run: succeeds" 0 $?
-expect "run: the header, without the version" "UUA · 17 jobs" "${${(f)out}[1]}"
+expect "run: the header, without the version" "UUA · 19 jobs" "${${(f)out}[1]}"
 
 mods="$F/home/.nvm/versions/node/v24.1.0/lib/node_modules"
 expect "run: every tool upgraded" "0 1.2.0 2.1.0 1.6.0 1.0.0 10.2.0 5.1.0" \
@@ -1736,6 +1960,14 @@ expect "run: both Python versions upgraded, the old ones kept" \
   "${(j: :)${(@o)${(@f)$(sed 's/-linux.*//' "$F/db/uv-pythons")}}}"
 expect "run: the series not installed left out" no "$(has "$(<"$F/db/uv-pythons")" 3.14)"
 expect "run: both uv tools upgraded" $'ruff 0.14.6\npre-commit 4.5.0' "$(<"$F/db/uv-tools")"
+expect "run: Oh My Zsh and both plugins at their remotes" "omz zsh-autosuggestions zsh-syntax-highlighting" \
+  "$( print -n omz
+      [[ "$(git -C "$F/home/.oh-my-zsh" rev-parse HEAD)" == "$(git -C "$F/git/omz.git" rev-parse master)" ]] || print -n " (omz behind)"
+      for p in zsh-autosuggestions zsh-syntax-highlighting; do
+        [[ "$(git -C "$F/home/.oh-my-zsh/custom/plugins/$p" rev-parse HEAD)" == "$(git -C "$F/git/$p.git" rev-parse master)" ]] &&
+          print -n " $p"
+      done )"
+expect "run: the plugins reported" yes "$(has "$out" "2 plugin(s) upgraded")"
 expect "run: bun globals and bun's CLI" yes \
   "$(grep -q 4.1.0 "$F/home/.bun/install/global/node_modules/typescript-language-server/package.json" &&
      grep -q 1.1.0 "$F/home/.bun/install/global/node_modules/@opencode/cli/package.json" && print yes)"
@@ -1815,6 +2047,18 @@ expect "check: Python versions reported" yes \
 expect "check: uv tools reported" yes "$(has "$out" "ruff 0.14.0 → 0.14.6")"
 expect "check: python nothing installed" "0.13.9 2 ruff 0.14.0" \
   "$(<"$F/db/uv") $(grep -c . "$F/db/uv-pythons") $(head -n 1 "$F/db/uv-tools")"
+
+# And for the zsh group: the remotes are asked, nothing is fetched.
+out="$(fake_run "$F" FAKE_SPEED=0.1 zsh "$ROOT/uua" --check --zsh)"
+expect "check: zsh exits 100 when updates exist" 100 $?
+expect "check: Oh My Zsh reported" yes "$(has "$out" "· update available")"
+expect "check: the plugins reported" yes "$(has "$out" "2 update(s) available")"
+plugin="$F/home/.oh-my-zsh/custom/plugins/zsh-autosuggestions"
+expect "check: the plugin still behind" 4 \
+  "$(git -C "$F/git/zsh-autosuggestions.git" rev-list --count "$(git -C "$plugin" rev-parse HEAD)..master")"
+expect "check: nothing fetched" "$(git -C "$plugin" rev-parse HEAD)" \
+  "$(git -C "$plugin" rev-parse '@{upstream}')"
+unset plugin
 
 # Stopped halfway: model APT's protected dpkg phase by ignoring INT.
 # It must finish the command it is running and start nothing more.

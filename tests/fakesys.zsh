@@ -2,10 +2,11 @@
 
 # Builds a fake system for uua under directory $1: stub apt-get, sudo,
 # curl and dpkg-query, an nvm with Node 22 installed and 24 out, npm, Bun,
-# the five AI CLIs, rustup with two toolchains and uv with two Python
-# versions and two tools, each with an update waiting and a pause where
-# the real one would download. `make demo` runs
-# uua against it, and the tests drive it; nothing outside $1 is touched.
+# the five AI CLIs, rustup with two toolchains, uv with two Python
+# versions and two tools, and Oh My Zsh with two plugins (git clones of
+# local remotes), each with an update waiting and a pause where the
+# real one would download. `make demo` runs uua against it, and the
+# tests drive it; nothing outside $1 is touched.
 # FAKE_SPEED scales the pauses (1 is demo speed). Run uua with the
 # environment `fakesys.zsh $1 env` prints.
 
@@ -500,3 +501,79 @@ case "$*" in
     cp @F@/latest/uv-tools @F@/db/uv-tools ;;
 esac
 EOF
+
+
+# Oh My Zsh and two plugins, each a git clone of a remote under $F/git
+# that has moved on since: Oh My Zsh by a commit, the plugins by a few.
+# The commits carry fixed dates and authors, and no git configuration
+# of the machine's reaches them, so every build gets the same hashes.
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+export GIT_AUTHOR_NAME=fake GIT_AUTHOR_EMAIL=fake@example.com
+export GIT_COMMITTER_NAME=fake GIT_COMMITTER_EMAIL=fake@example.com
+integer fake_day=0
+
+# fake_commit <name> <message>: a commit of everything in the working
+# clone of remote <name>, a day after the one before.
+fake_commit() {
+  (( fake_day++ ))
+  git -C "$F/git/$1.work" add -A
+  GIT_AUTHOR_DATE="2026-11-$(printf %02d $fake_day)T12:00:00Z" \
+    GIT_COMMITTER_DATE="2026-11-$(printf %02d $fake_day)T12:00:00Z" \
+    git -C "$F/git/$1.work" commit -qm "$2"
+}
+
+# fake_remote <name>: a remote with a first commit, and its working clone.
+fake_remote() {
+  git init -q --bare -b master "$F/git/$1.git"
+  git init -q -b master "$F/git/$1.work"
+  git -C "$F/git/$1.work" remote add origin "$F/git/$1.git"
+  print -r -- "$1" >"$F/git/$1.work/README"
+  fake_commit "$1" "first"
+}
+
+fake_push() {
+  git -C "$F/git/$1.work" push -q origin master 2>/dev/null
+}
+
+# fake_advance <name> <n>: n more commits on the remote.
+fake_advance() {
+  local i
+
+  for i in {1..$2}; do
+    print -r -- "change $i" >>"$F/git/$1.work/README"
+    fake_commit "$1" "change $i"
+  done
+
+  fake_push "$1"
+}
+
+mkdir -p "$F/git"
+
+fake_remote omz
+print -r -- '# oh-my-zsh' >"$F/git/omz.work/oh-my-zsh.sh"
+
+script_to "$F/git/omz.work/tools/upgrade.sh" <<'EOF'
+#!/usr/bin/env zsh
+. @F@/lib.sh
+cd "$ZSH" || exit 1
+echo "Updating Oh My Zsh"
+nap 0.6
+git pull --quiet --rebase origin master || exit 1
+echo "Hooray! Oh My Zsh has been updated!"
+EOF
+
+fake_commit omz "oh my zsh"
+fake_push omz
+git clone -q "$F/git/omz.git" "$F/home/.oh-my-zsh" 2>/dev/null
+fake_advance omz 1
+
+mkdir -p "$F/home/.oh-my-zsh/custom/plugins"
+
+for p in zsh-autosuggestions zsh-syntax-highlighting; do
+  fake_remote "$p"
+  fake_push "$p"
+  git clone -q "$F/git/$p.git" "$F/home/.oh-my-zsh/custom/plugins/$p" 2>/dev/null
+done
+
+fake_advance zsh-autosuggestions 4
+fake_advance zsh-syntax-highlighting 2
