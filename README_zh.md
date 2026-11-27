@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-一条命令并行更新 APT 软件包、Node.js、npm、Bun、npm/bun 全局包、Rust 工具链以及常用 AI 编程 CLI。
+一条命令并行更新 APT 软件包、Node.js、npm、Bun、npm/bun 全局包、Rust 工具链、uv 及其管理的 Python 版本与工具，以及常用 AI 编程 CLI。
 
 ![UUA 运行演示](assets/demo.svg)
 
@@ -11,6 +11,7 @@
 - **系统软件包**：Debian/Ubuntu 上的 APT 软件包（`apt-get update` 与 `upgrade`）
 - **Node.js 与 Bun**：通过 `nvm` 更新最新 Node.js LTS（保留手动固定的 `default` 别名）、`npm`、`bun` 以及全局包（`npm -g`、`bun -g`）
 - **Rust**：`rustup` 及其管理的工具链（`stable`、`beta`、`nightly` 等；固定版本的工具链与 `cargo install` 二进制文件保持不变）
+- **Python**：`uv` 本身（仅对官方独立安装脚本装的 uv 执行自更新；通过 pip、pipx 等包管理器安装的 uv 交由对应工具更新）、uv 安装的 CPython 版本（`uv python upgrade`，升级到最新补丁版本）以及通过 `uv tool` 安装的工具（`uv tool upgrade --all`，遵循安装时的版本约束）
 - **AI 编程 CLI**：Claude Code（`claude`）、Codex（`codex`）、Antigravity（`agy`）、OpenCode（`opencode`）、Pi（`pi` 及其扩展）
 
 未安装的工具会自动静默跳过。互不依赖的任务会并行执行，并在终端实时展示进度面板（管道或日志环境下则按任务逐行输出）。仅在运行 APT 分组时（`--check` 除外）才会在启动前提示输入一次 `sudo` 密码。
@@ -50,6 +51,7 @@ uua --prune-only    # 仅执行清理，不更新任何内容（可与分组参�
 uua --apt           # 仅更新 APT 软件包
 uua --node          # 仅更新 node、npm、bun 及全局包
 uua --rust          # 仅更新 rustup 与 Rust 工具链
+uua --python        # 仅更新 uv 及其管理的 Python 版本与工具
 uua --ai            # 仅更新 AI 编程 CLI
 uua --verbose       # 在进度面板上方实时输出各命令日志
 uua --keep-logs     # 保留本次运行日志于 ~/.local/state/uua/（失败时默认保留）
@@ -58,7 +60,7 @@ uua --help          # 查看完整选项与详细说明
 ```
 
 - **组合筛选**：分组参数可自由组合（例如 `uua --apt --ai`）。
-- **安全清理（`--prune` / `--prune-only`）**：不加 `--prune` 时不会删除任何内容；启用后会清理早于当前 LTS 的旧版 Node.js（保留 `default` 指向的版本及正在被进程占用的版本）、旧版 Codex 独立发行包以及无用的 APT 依赖（`apt-get autoremove`），不会删除任何 Rust 工具链。`uua --prune-only` 仅执行这套清理而不做任何更新；支持同样的分组参数，`--check --prune-only` 则只报告会删除什么。
+- **安全清理（`--prune` / `--prune-only`）**：不加 `--prune` 时不会删除任何内容；启用后会清理早于当前 LTS 的旧版 Node.js（保留 `default` 指向的版本及正在被进程占用的版本）、旧版 Codex 独立发行包以及无用的 APT 依赖（`apt-get autoremove`），不会删除任何 Rust 工具链，也不会删除 uv 升级后保留的旧 Python 补丁版本（虚拟环境可能仍在使用）。`uua --prune-only` 仅执行这套清理而不做任何更新；支持同样的分组参数，`--check --prune-only` 则只报告会删除什么。
 - **安全中断（`Ctrl-C`）**：立即停止运行中的任务与未完成的 APT 下载；若 APT 已进入 `dpkg` 安装阶段，UUA 会等待其安全结束。
 
 ### 退出码

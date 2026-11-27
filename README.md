@@ -2,7 +2,7 @@
 
 English | [简体中文](README_zh.md)
 
-Update APT packages, Node.js, npm, Bun, global npm/bun packages, Rust toolchains, and AI coding CLIs in one parallel run.
+Update APT packages, Node.js, npm, Bun, global npm/bun packages, Rust toolchains, uv with its Python versions and tools, and AI coding CLIs in one parallel run.
 
 ![UUA live terminal demo](assets/demo.svg)
 
@@ -11,6 +11,7 @@ Update APT packages, Node.js, npm, Bun, global npm/bun packages, Rust toolchains
 - **System**: APT packages on Debian/Ubuntu (`apt-get update` & `upgrade`)
 - **Node.js & Bun**: Latest Node.js LTS via `nvm` (respecting pinned `default` aliases), `npm`, `bun`, and global registry packages (`npm -g`, `bun -g`)
 - **Rust**: `rustup` and tracked toolchains (`stable`, `beta`, `nightly`, etc.; pinned versions and `cargo install` binaries are left untouched)
+- **Python**: `uv` (self-update for the standalone install; a uv from pip, pipx, or another package manager is left to it), the CPython versions uv installed (`uv python upgrade`, to the latest patch release), and tools installed with `uv tool` (`uv tool upgrade --all`, within each tool's version requirement)
 - **AI Coding CLIs**: Claude Code (`claude`), Codex (`codex`), Antigravity (`agy`), OpenCode (`opencode`), and Pi (`pi` + extensions)
 
 Tools that are not installed on your machine are silently skipped. Independent steps run in parallel on a live terminal progress board (or print one summary line per job when piped or logged). `sudo` is requested once up front, and only when the APT group runs (outside `--check`).
@@ -50,6 +51,7 @@ uua --prune-only    # only run that removal; nothing is updated (combine with gr
 uua --apt           # only APT packages
 uua --node          # only node, npm, bun, and global npm/bun packages
 uua --rust          # only rustup and Rust toolchains
+uua --python        # only uv, its Python versions, and its tools
 uua --ai            # only AI coding CLIs
 uua --verbose       # stream live command output above the board
 uua --keep-logs     # keep run logs in ~/.local/state/uua/ (kept automatically on failure)
@@ -58,7 +60,7 @@ uua --help          # full option and behavior reference
 ```
 
 - **Combine filters**: Group flags can be combined freely (e.g., `uua --apt --ai`).
-- **Safe cleanup (`--prune` / `--prune-only`)**: Nothing is removed unless `--prune` is passed. With `--prune`, UUA removes Node.js releases older than the current LTS (keeping `default` and any release used by a running process), older standalone Codex releases, and unused APT packages (`apt-get autoremove`). Rust toolchains are never removed. `uua --prune-only` runs just that cleanup with no updates around it; it takes the same group flags, and `--check --prune-only` reports what it would remove.
+- **Safe cleanup (`--prune` / `--prune-only`)**: Nothing is removed unless `--prune` is passed. With `--prune`, UUA removes Node.js releases older than the current LTS (keeping `default` and any release used by a running process), older standalone Codex releases, and unused APT packages (`apt-get autoremove`). Rust toolchains are never removed, and neither are the Python patch releases uv keeps after an upgrade (virtual environments may still use them). `uua --prune-only` runs just that cleanup with no updates around it; it takes the same group flags, and `--check --prune-only` reports what it would remove.
 - **Safe interruption (`Ctrl-C`)**: Cancels active jobs and pending APT downloads immediately; if `dpkg` is already running, UUA waits for it to finish safely.
 
 ### Exit Codes

@@ -3,10 +3,11 @@
 # uua — Universal Update All
 #
 # Updates APT packages, Node.js (through nvm), npm, Bun, the global
-# npm/bun packages, rustup with the Rust toolchains it manages and a set
-# of AI coding CLIs in one run. Every step is a job that starts the
-# moment the jobs it builds on have finished, so everything that can
-# run at the same time does:
+# npm/bun packages, rustup with the Rust toolchains it manages, uv with
+# the Python versions and tools it manages and a set of AI coding CLIs
+# in one run. Every step is a job that starts the moment the jobs it
+# builds on have finished, so everything that can run at the same time
+# does:
 #
 #   apt ─────────────────────────→ AI CLIs installed by apt
 #   node ─→ npm ─→ npm -g
@@ -14,6 +15,8 @@
 #   bun ──→ bun -g (after node too)
 #       └────────────────────────→ AI CLIs installed by bun
 #   rustup (after apt, when apt installed it) ─→ rust toolchains
+#   uv (after apt, when apt installed it) ─→ python versions
+#                                         └─→ uv tools
 #   AI CLIs with installers of their own, from the start
 #
 # The registry and release queries all go out first, while the sudo
@@ -44,11 +47,12 @@ _UUA_KEEP_LOGS=0
 _UUA_NO_COLOR=0
 _UUA_VERBOSE=0
 
-# Group filters: --apt / --node / --ai select the group(s) to run;
-# _UUA_FILTERED marks that at least one was given.
+# Group filters: --apt / --node / --rust / --python / --ai select the
+# group(s) to run; _UUA_FILTERED marks that at least one was given.
 _UUA_WANT_APT=0
 _UUA_WANT_NODE=0
 _UUA_WANT_RUST=0
+_UUA_WANT_PYTHON=0
 _UUA_WANT_AI=0
 _UUA_FILTERED=0
 
@@ -117,14 +121,15 @@ _init_colors() {
       _UUA_GC=(
         total  $'\033[38;5;45m'   system $'\033[38;5;214m'
         node   $'\033[38;5;77m'   bun    $'\033[38;5;211m'
-        rust   $'\033[38;5;166m'  ai     $'\033[38;5;141m'
-        failed $'\033[38;5;203m'  track  $'\033[38;5;240m'
+        rust   $'\033[38;5;166m'  python $'\033[38;5;68m'
+        ai     $'\033[38;5;141m'  failed $'\033[38;5;203m'
+        track  $'\033[38;5;240m'
       )
     else
       _UUA_GC=(
         total  $'\033[96m'  system $'\033[93m'  node  $'\033[92m'
-        bun    $'\033[95m'  rust   $'\033[31m'  ai    $'\033[94m'
-        failed $'\033[91m'  track  $'\033[90m'
+        bun    $'\033[95m'  rust   $'\033[31m'  python $'\033[34m'
+        ai     $'\033[94m'  failed $'\033[91m'  track  $'\033[90m'
       )
     fi
   else
@@ -799,6 +804,43 @@ _rustup_latest() {
     grep -Eo "^version[[:space:]]*=[[:space:]]*['\"]?[0-9]+(\.[0-9]+){1,3}" |
     grep -Eo "$_UUA_VER_RE" |
     head -n 1
+}
+
+
+# The latest uv release, from the manifest "uv self update" itself
+# reads (since uv 0.11.2): Astral's mirror, or the one
+# UV_ASTRAL_MIRROR_URL names, then the manifest on GitHub, which uv
+# falls back to only from the default mirror. The manifest lists the
+# newest release first, so only its first line is read.
+_uv_latest() {
+  local mirror="${UV_ASTRAL_MIRROR_URL%/}"
+  local url v
+  local -a urls
+
+  command -v curl >/dev/null 2>&1 || return 1
+
+  if [[ -n "$mirror" ]]; then
+    urls=("$mirror/github/versions/main/v1/uv.ndjson")
+  else
+    urls=(
+      https://releases.astral.sh/github/versions/main/v1/uv.ndjson
+      https://raw.githubusercontent.com/astral-sh/versions/main/v1/uv.ndjson
+    )
+  fi
+
+  for url in $urls; do
+    v="$(
+      curl -fsSL --max-time 20 --retry 2 "$url" 2>/dev/null |
+        head -n 1 |
+        grep -Eo '"version"[[:space:]]*:[[:space:]]*"[^"]+"' |
+        head -n 1 |
+        grep -Eo "$_UUA_VER_RE"
+    )"
+
+    [[ -n "$v" ]] && { print -r -- "$v"; return 0 }
+  done
+
+  return 1
 }
 
 
@@ -1548,8 +1590,8 @@ _step_apt_prune() {
   _activity "looking for unused packages"
   unused="$(_apt_unused)"
 
-  # The count needs no root, so sudo is only asked for once there is
-  # something to remove.
+  # The count needs no root, so the credentials collected up front are
+  # only checked once there is something to remove.
   (( unused )) || { _row ok "no unused packages"; _mark_uptodate; return 0 }
 
   _sudo_ready || return
@@ -2208,6 +2250,455 @@ _step_rust() {
 
 
 # ─────────────────────────────────────────────────────────────
+# Jobs: uv / Python
+# ─────────────────────────────────────────────────────────────
+
+# The receipt uv's standalone installer leaves, into REPLY (empty when
+# there is none), looked for where "uv self update" looks: the
+# directory AXOUPDATER_CONFIG_PATH names, or else uv's directory under
+# XDG_CONFIG_HOME and then under ~/.config.
+_uv_receipt() {
+  local dir
+  local -a dirs
+
+  REPLY=""
+
+  if [[ -n "${AXOUPDATER_CONFIG_PATH:-}" ]]; then
+    dirs=("$AXOUPDATER_CONFIG_PATH")
+  else
+    [[ -n "${XDG_CONFIG_HOME:-}" ]] && dirs+=("$XDG_CONFIG_HOME/uv")
+    dirs+=("$HOME/.config/uv")
+  fi
+
+  for dir in $dirs; do
+    [[ -f "$dir/uv-receipt.json" ]] || continue
+
+    REPLY="$dir/uv-receipt.json"
+    return 0
+  done
+
+  return 1
+}
+
+
+# Where the standalone installer put uv, from its receipt, into REPLY:
+# the install prefix, which holds the executables themselves or, in
+# the installer's other layouts, a bin directory that does. Empty
+# without a receipt.
+_uv_install_prefix() {
+  local json
+  local MATCH MBEGIN MEND
+  local -a match mbegin mend
+
+  _uv_receipt || return 1
+  json="$(<"$REPLY")"
+  REPLY=""
+
+  [[ "$json" =~ '"install_prefix"[[:space:]]*:[[:space:]]*"([^"]+)"' ]] || return 1
+  REPLY="$match[1]"
+}
+
+
+# True when uv is there to work with: on PATH, or where its standalone
+# installer put it when the invoking shell has not picked that up (a
+# cron job, say). Each job resolves it in its own subshell.
+_load_uv() {
+  local dir
+  local -a dirs
+
+  command -v uv >/dev/null 2>&1 && return 0
+
+  _uv_install_prefix && dirs=("$REPLY" "$REPLY/bin")
+  dirs+=("${XDG_BIN_HOME:-$HOME/.local/bin}")
+
+  for dir in $dirs; do
+    [[ -x "$dir/uv" ]] || continue
+
+    PATH="$dir:$PATH"
+    rehash 2>/dev/null
+    break
+  done
+
+  command -v uv >/dev/null 2>&1
+}
+
+
+# Who installed uv, into REPLY: "absent", "apt", "native" for the
+# standalone installer, the one install "uv self update" can replace,
+# or "other" for anything else (pip, pipx, Homebrew, a copied binary).
+# uv takes its install for the standalone one only when the receipt
+# names the directory the running executable is in, so this does too.
+_uv_owner() {
+  local bin dir prefix
+
+  REPLY=absent
+  bin="$(command -v uv 2>/dev/null)" || return 0
+
+  if _is_apt_managed uv; then
+    REPLY=apt
+    return 0
+  fi
+
+  REPLY=other
+  [[ "$bin" == /* ]] || return 0
+  _uv_install_prefix || { REPLY=other; return 0 }
+
+  prefix="${REPLY:A}"
+  dir="${bin:A:h}"
+  REPLY=other
+
+  [[ "$dir" == "$prefix" || "$dir" == "$prefix/bin" ]] && REPLY=native
+
+  return 0
+}
+
+
+_step_uv() {
+  local log="$_UUA_RUN_DIR/uv"
+  local current latest
+
+  if ! _load_uv; then
+    _row absent "uv not installed"
+    return 0
+  fi
+
+  current="$(_uua_ver uv --version)"
+
+  # A uv a package manager installed cannot replace itself: "uv self
+  # update" refuses to. One from apt has just been handled by the apt
+  # job; any other is left to whatever installed it.
+  _uv_owner
+
+  case "$REPLY" in
+    apt)
+      _row ok "${current:-unknown} · managed by apt"
+      _mark_uptodate
+      return 0
+      ;;
+
+    other)
+      _row ok "${current:-unknown} · not from the standalone installer"
+      _sub note "uv self update only replaces that install; update this one where it came from"
+      _mark_uptodate
+      return 0
+      ;;
+  esac
+
+  command -v curl >/dev/null 2>&1 ||
+    { _step_error "curl is needed to check for releases"; return }
+
+  _phase 0 0.3 1
+  _activity "checking the latest release"
+  latest="$(_fetch uv-latest "$_UUA_QUERY_LIMIT" _uv_latest)"
+
+  [[ -n "$current" && -n "$latest" ]] ||
+    { _step_error "unable to detect the version"; return }
+
+  _needs_install "$current" "$latest" || return 0
+
+  # The installer it re-runs edits shell profiles only when the first
+  # install did: the receipt records that, and uv passes it on.
+  _phase 0.3 0.95 6
+  _run_task "updating to $latest" "$log-install.log" "$_UUA_INSTALL_LIMIT" \
+    uv self update ||
+    { _step_error "self-update failed" "$log-install.log"; return }
+
+  rehash 2>/dev/null
+  _finish_upgrade "$current" "$(_uua_ver uv --version)" "" "$log-install.log"
+}
+
+
+# The CPython builds in "uv python list --managed-python" output (file
+# $1), installed and downloadable, as "series release installed key"
+# lines. The series is the build without its patch release, the
+# variant and platform kept ("cpython-3.13-linux-x86_64-gnu",
+# "cpython-3.14+freethreaded-linux-x86_64-gnu"); installed is 1 or 0.
+# "uv python upgrade" moves only CPython, and a prerelease
+# ("3.15.0a3") is left out: is-at-least cannot order it.
+_uv_cpython() {
+  local key where installed
+  local MATCH MBEGIN MEND
+  local -a match mbegin mend
+
+  while read -r key where _; do
+    [[ "$key" =~ '^cpython-([0-9]+\.[0-9]+)\.([0-9]+)(\+[a-z]+)?-(.+)$' ]] || continue
+
+    installed=1
+    [[ "$where" == '<download'* ]] && installed=0
+
+    print -r -- "cpython-$match[1]$match[3]-$match[4] $match[1].$match[2] $installed $key"
+  done <"$1"
+}
+
+
+# Reads the _uv_cpython lines of listing $1 into the caller's arrays:
+# for each series uv has installed, its newest installed release
+# (have), that release's key (have_key) and the newest release uv
+# knows of, installed or not (newest); every installed key in keys.
+_uv_cpython_read() {
+  local series v installed key
+
+  have=() have_key=() newest=() keys=()
+
+  for series v installed key in ${=$(_uv_cpython "$1")}; do
+    if (( installed )); then
+      keys[$key]=1
+
+      if [[ -z "$have[$series]" ]] || ! is-at-least "$v" "$have[$series]"; then
+        have[$series]="$v"
+        have_key[$series]="$key"
+      fi
+    fi
+
+    if [[ -z "$newest[$series]" ]] || ! is-at-least "$v" "$newest[$series]"; then
+      newest[$series]="$v"
+    fi
+  done
+}
+
+
+_step_python() {
+  local log="$_UUA_RUN_DIR/python"
+  local series key old
+  local -a moved
+  local -A have have_key newest keys before from
+
+  if ! _load_uv; then
+    _row absent "uv not installed"
+    return 0
+  fi
+
+  # A uv from pip or another package manager can predate "uv python
+  # upgrade"; say so rather than fail on an unknown subcommand.
+  if ! uv python upgrade --help >/dev/null 2>&1; then
+    _step_error "upgrading Python versions needs a newer uv (this is $(_uua_ver uv --version))"
+    return
+  fi
+
+  # Downloads allowed for the listing alone: with python-downloads set
+  # to "never" uv lists no releases to compare against, and --check
+  # would call every version current.
+  _phase 0 0.1 0.5
+  _run_task "listing Python versions" "$log-list.log" "$_UUA_QUERY_LIMIT" \
+    env UV_PYTHON_DOWNLOADS=automatic uv python list --managed-python ||
+    { _step_error "unable to list Python versions" "$log-list.log"; return }
+
+  _uv_cpython_read "$log-list.log"
+
+  if (( ! $#have )); then
+    _row absent "no Python installed by uv"
+    return 0
+  fi
+
+  # uv knows the releases it can install from the list built into it,
+  # so --check compares against those, as the upgrade itself would.
+  if (( _UUA_CHECK_ONLY )); then
+    for series in ${(ko)have}; do
+      _ver_needs_update "$have[$series]" "$newest[$series]" &&
+        moved+=("$have_key[$series] → $newest[$series]")
+    done
+
+    if (( ! $#moved )); then
+      _row ok "up to date"
+      _mark_uptodate
+      return 0
+    fi
+
+    _row available "$#moved update(s) available"
+
+    for key in $moved; do
+      _sub available "$key"
+    done
+
+    _mark_available
+    return 0
+  fi
+
+  before=("${(@kv)keys}")
+  from=("${(@kv)have}")
+
+  _phase 0.1 0.9 8
+  _run_task "upgrading ${#have} Python version(s)" "$log-upgrade.log" \
+    "$_UUA_WORKER_LIMIT" uv python upgrade ||
+    { _step_error "upgrade failed" "$log-upgrade.log"; return }
+
+  # What is installed now and was not before is what moved. uv keeps
+  # the patch releases it replaced: environments may still use them.
+  _phase 0.9 0.98 0.5
+  _run_task "listing Python versions" "$log-after.log" "$_UUA_QUERY_LIMIT" \
+    uv python list --managed-python ||
+    { _step_error "unable to list Python versions after the upgrade" "$log-after.log"; return }
+
+  _uv_cpython_read "$log-after.log"
+
+  # Only a series installed before: the upgrade never adds one, so a
+  # new series is something else (the tools job, running alongside)
+  # installing it.
+  for series in ${(ko)have}; do
+    key="$have_key[$series]"
+    (( ${+from[$series]} )) || continue
+    (( ${+before[$key]} )) && continue
+
+    old="$from[$series]"
+    moved+=("$key (from $old)")
+  done
+
+  if (( ! $#moved )); then
+    _row ok "up to date"
+    _mark_uptodate
+    return 0
+  fi
+
+  _row updated "$#moved version(s) upgraded"
+
+  for key in $moved; do
+    _sub updated "$key"
+  done
+
+  _mark_updated
+}
+
+
+# "name version" for each tool in "uv tool list" output (file $1). A
+# tool's own line is "name v1.2.3", with whatever --outdated and the
+# --show-* flags add in brackets after it; its executables follow on
+# "- name" lines.
+_uv_tools() {
+  sed -nE 's/^([^ -][^ ]*) v([^ ]+).*/\1 \2/p' "$1" 2>/dev/null
+}
+
+
+_step_uv_tools() {
+  local log="$_UUA_RUN_DIR/uv-tools"
+  local name v req latest uvver line
+  local MATCH MBEGIN MEND
+  local -a lines moved held match mbegin mend
+  local -A was
+
+  if ! _load_uv; then
+    _row absent "uv not installed"
+    return 0
+  fi
+
+  _phase 0 0.1 0.5
+  _run_task "listing tools" "$log-list.log" "$_UUA_QUERY_LIMIT" uv tool list ||
+    { _step_error "unable to list tools" "$log-list.log"; return }
+
+  lines=(${(f)"$(_uv_tools "$log-list.log")"})
+
+  # A tool uv cannot read (its Python removed from under it, say) is
+  # left out of the list with a warning on stderr. With every tool like
+  # that the list is empty, which is not the same as having none.
+  if (( ! $#lines )); then
+    if grep -qv -e '^No tools installed' -e '^[[:space:]]*$' "$log-list.log.err" 2>/dev/null; then
+      _step_error "unable to read the installed tools" "$log-list.log"
+      return
+    fi
+
+    _row absent "no tools installed"
+    return 0
+  fi
+
+  if (( _UUA_CHECK_ONLY )); then
+    # --outdated sets each tool beside the newest release on its index,
+    # not the newest its install requirement allows, which is as far as
+    # "uv tool upgrade" goes. Telling the two apart would take a PEP 440
+    # specifier matcher, so a requirement is shown beside the release
+    # counted; only the two that rule an upgrade out are not counted: a
+    # pin to one release ("==1.2.3") and a direct reference ("@ git+...",
+    # a URL or a path), which never moves to an index release.
+    uvver="$(_uua_ver uv --version)"
+
+    if [[ -n "$uvver" ]] && ! is-at-least 0.10.10 "$uvver"; then
+      _step_error "checking for tool updates needs uv 0.10.10 or later (this is $uvver)"
+      return
+    fi
+
+    _phase 0.1 0.95 5
+    _run_task "checking for tool updates" "$log-check.log" "$_UUA_INSTALL_LIMIT" \
+      uv tool list --outdated --show-version-specifiers ||
+      { _step_error "unable to check for updates" "$log-check.log"; return }
+
+    while IFS='|' read -r name v req latest; do
+      [[ -n "$name" ]] || continue
+
+      if [[ -z "$req" ]]; then
+        moved+=("$name $v → $latest")
+      elif [[ "$req" == @* ]]; then
+        held+=("$name $v: $latest is on its index; installed from ${req#@ }")
+      elif [[ "$req" =~ '^===?[[:space:]]*[^,*[:space:]]+$' ]]; then
+        held+=("$name $v: $latest is out; pinned to $req")
+      else
+        moved+=("$name $v → $latest (required: $req)")
+      fi
+    done < <(
+      sed -nE 's/^([^ -][^ ]*) v([^ ]+)( \[required: ([^]]*)\])?.* \[latest: ([^]]+)\]$/\1|\2|\4|\5/p' \
+        "$log-check.log"
+    )
+
+    if (( $#moved )); then
+      _row available "$#moved update(s) available"
+
+      for line in $moved; do
+        _sub available "$line"
+      done
+
+      _mark_available
+    else
+      _row ok "up to date"
+      _mark_uptodate
+    fi
+
+    for line in $held; do
+      _sub note "$line"
+    done
+
+    # The tools left out for being unreadable, which the upgrade would
+    # fail on.
+    for line in ${(f)"$(sed -n 's/^warning: //p' "$log-check.log.err" 2>/dev/null)"}; do
+      _sub warn "$line"
+    done
+
+    return 0
+  fi
+
+  for line in $lines; do
+    was[${line%% *}]="${line#* }"
+  done
+
+  _phase 0.1 0.9 8
+  _run_task "upgrading $#lines tool(s)" "$log-upgrade.log" "$_UUA_WORKER_LIMIT" \
+    uv tool upgrade --all ||
+    { _step_error "upgrade failed" "$log-upgrade.log"; return }
+
+  # The listing after says what moved; uv's own messages have changed
+  # wording between releases.
+  _phase 0.9 0.98 0.5
+  _run_task "listing tools" "$log-after.log" "$_UUA_QUERY_LIMIT" uv tool list ||
+    { _step_error "unable to list tools after the upgrade" "$log-after.log"; return }
+
+  for line in ${(f)"$(_uv_tools "$log-after.log")"}; do
+    name="${line%% *}" v="${line#* }"
+    [[ -n "$was[$name]" && "$was[$name]" != "$v" ]] && moved+=("$name $was[$name] → $v")
+  done
+
+  if (( ! $#moved )); then
+    _row ok "up to date"
+    _mark_uptodate
+    return 0
+  fi
+
+  _row updated "$#moved tool(s) upgraded"
+
+  for line in $moved; do
+    _sub updated "$line"
+  done
+
+  _mark_updated
+}
+
+
+# ─────────────────────────────────────────────────────────────
 # Jobs: global packages
 # ─────────────────────────────────────────────────────────────
 
@@ -2302,7 +2793,8 @@ _codex_prune() {
 
   (( n )) && print -r -- "$n"
 
-  return "$failed"
+  # Not the count itself: an exit status wraps at 256.
+  (( ! failed ))
 }
 
 
@@ -2520,7 +3012,8 @@ _worker_tool() {
     if (( _UUA_PRUNE && ! _UUA_CHECK_ONLY )); then
       _phase 0.88 0.92 1
       _activity "removing old releases"
-      n="$(${=prune} remove)"
+      n="$(${=prune} remove)" ||
+        notes+=("some old release(s) could not be removed")
       [[ -n "$n" ]] && notes+=("$n old release(s) removed")
     else
       n="$(${=prune} count)"
@@ -2761,9 +3254,10 @@ _plan_build() {
 
   # A --prune-only run plans only the removals: the APT packages
   # nothing needs, the old Node.js releases and the old releases of an
-  # AI CLI with an installer of its own. Nothing waits for anything,
-  # and the Rust group, whose toolchains are never removed, plans
-  # nothing at all.
+  # AI CLI with an installer of its own. Nothing waits for anything.
+  # The Rust group, whose toolchains are never removed, plans nothing
+  # at all, and neither does the Python group: uv keeps the patch
+  # releases it replaced because environments may still use them.
   if (( _UUA_PRUNE_ONLY )); then
     # The apt job keeps its key: the stop handling that waits for dpkg
     # to finish safely must cover autoremove too.
@@ -2836,6 +3330,25 @@ _plan_build() {
     [[ "$REPLY" == apt ]] && _UUA_J_DEPS[rustup]=apt
   fi
 
+  if _group_enabled _UUA_WANT_PYTHON; then
+    # A newer uv knows newer Python releases, so the Python versions
+    # wait for it. The tools do too, but not for the Python versions:
+    # uv installs a new patch release beside the old one, so a tool
+    # environment has an interpreter either way.
+    _plan_add uv python uv "" _step_uv
+    _plan_add python python python uv _step_python "$_UUA_WORKER_LIMIT"
+    _plan_add uv-tools python "uv tools" uv _step_uv_tools "$_UUA_WORKER_LIMIT"
+
+    _uv_owner
+    _UUA_J_OWNER[uv]="$REPLY"
+
+    # Without uv there is nothing of its to update.
+    _UUA_J_OWNER[python]="$REPLY"
+    _UUA_J_OWNER[uv-tools]="$REPLY"
+
+    [[ "$REPLY" == apt ]] && _UUA_J_DEPS[uv]=apt
+  fi
+
   if _group_enabled _UUA_WANT_AI; then
     for row in $_UUA_TOOLS; do
       _tool_fields "$row"
@@ -2894,6 +3407,11 @@ _prefetch_all() {
     [[ "$_UUA_J_OWNER[rustup]" != (absent|apt) ]] &&
       _prefetch rustup-latest "$_UUA_QUERY_LIMIT" _rustup_latest
   fi
+
+  # Only the standalone install updates itself; any other is left to
+  # what installed it, without asking.
+  (( ${+_UUA_J_NAME[uv]} )) && [[ "$_UUA_J_OWNER[uv]" == native ]] &&
+    _prefetch uv-latest "$_UUA_QUERY_LIMIT" _uv_latest
 
   for row in $_UUA_TOOLS; do
     _tool_fields "$row"
@@ -3871,11 +4389,11 @@ _board_end() {
 
 
 # True when job $1 has nothing to work on: a tool this machine does
-# not have, or nothing of its kind (no Rust toolchains, no global
-# packages). Hidden from the board and the printout, and never counted.
-# The plan's owner resolution knows it for the AI CLIs and rustup
-# before the job even runs; every other job says so in its row once it
-# has reported.
+# not have, or nothing of its kind (no Rust toolchains, no Python
+# versions or tools from uv, no global packages). Hidden from the board
+# and the printout, and never counted. The plan's owner resolution
+# knows it for the AI CLIs, rustup and uv before the job even runs;
+# every other job says so in its row once it has reported.
 _job_hidden() {
   local key="$1"
 
@@ -4013,8 +4531,9 @@ _usage() {
 UUA $UUA_VERSION — Universal Update All
 
 Updates APT packages, Node.js (through nvm), npm, Bun, the global
-npm/bun packages, rustup with the Rust toolchains it manages and a set
-of AI coding CLIs in one run.
+npm/bun packages, rustup with the Rust toolchains it manages, uv with
+the Python versions and tools it manages and a set of AI coding CLIs
+in one run.
 
 Usage: uua [options]
 
@@ -4027,12 +4546,15 @@ Options:
                 the current one, and APT packages nothing needs. A
                 release a running process uses is kept.
   --prune-only  Only that removal; nothing is updated or installed.
-                Takes the same group flags; the Rust group has nothing
-                to prune. With --check it reports what would go.
+                Takes the same group flags; the Rust and Python groups
+                have nothing to prune. With --check it reports what
+                would go.
   --apt         Only the APT group
   --node        Only the Node.js group: node, npm, bun and the global
                 npm/bun packages
   --rust        Only the Rust group: rustup and the toolchains it manages
+  --python      Only the Python group: uv, the Python versions it
+                manages and the tools it installed
   --ai          Only the AI CLI group
   --verbose     Show the output of every command as it runs, each line
                 prefixed with the log it comes from ("[npm-install]",
@@ -4053,6 +4575,7 @@ How it runs:
     node → npm → npm globals
     bun → bun globals (after node too: it looks packages up with npm)
     rustup → rust toolchains (after apt too, when apt installed rustup)
+    uv → python versions, uv tools (after apt too, when apt installed uv)
     AI CLIs (${(j:, :)labels}):
       from the start when they update themselves; after apt, npm or bun
       when that package manager installed them
@@ -4066,9 +4589,9 @@ How it runs:
 
   On a terminal a live board shows each job's state, what it is doing
   and the latest line of its log, and a progress bar in the color of its
-  group (apt, node, bun, rust, AI CLIs), under a bar for the whole run;
-  the last frame stays, with the details. Elsewhere each job prints once,
-  when it finishes.
+  group (apt, node, bun, rust, python, AI CLIs), under a bar for the
+  whole run; the last frame stays, with the details. Elsewhere each job
+  prints once, when it finishes.
 
 AI CLIs:
   A tool whose executable apt owns is left to apt. Pi's extension
@@ -4089,6 +4612,21 @@ Rust:
   installed with "cargo install" are left alone. A rustup apt owns is
   left to apt.
 
+Python:
+  Updates uv itself ("uv self update") when its standalone installer
+  put it there; a uv from apt, pip, pipx or any other package manager
+  is left to that. Then, with whichever uv it is, the Python versions
+  uv installed move to their latest patch release ("uv python
+  upgrade"; CPython only, the one uv upgrades) and the tools it
+  installed are upgraded ("uv tool upgrade --all"), each within the
+  version requirement it was installed with. uv keeps the patch
+  releases it replaced, since virtual environments may still use
+  them, and so does uua. --check compares against the releases the
+  installed uv knows of. Checking the tools needs uv 0.10.10 or later;
+  a tool with a newer release on its index counts, its requirement
+  shown beside it, unless it is pinned to one release ("==1.2.3") or
+  installed from a URL, git or a path.
+
 Global packages:
   Every npm -g and bun -g package installed from a registry, except
   the ones the jobs above own. Linked, local and git packages are left
@@ -4100,9 +4638,9 @@ Removal:
   with no updates around it.
 
 Time limits:
-  ${_UUA_QUERY_LIMIT}s per version query, $(( _UUA_INSTALL_LIMIT / 60 ))min per install, $(( _UUA_WORKER_LIMIT / 60 ))min per AI CLI or Rust update. APT has
-  none: Ctrl-C cancels downloads, but waits for dpkg to stop safely
-  if installation has already started.
+  ${_UUA_QUERY_LIMIT}s per version query, $(( _UUA_INSTALL_LIMIT / 60 ))min per install, $(( _UUA_WORKER_LIMIT / 60 ))min per AI CLI, Rust or
+  Python update. APT has none: Ctrl-C cancels downloads, but waits for
+  dpkg to stop safely if installation has already started.
 
 Logs:
   $_UUA_LOG_ROOT/run-<time>-<pid>
@@ -4201,6 +4739,7 @@ main() {
       --apt)       _UUA_WANT_APT=1 _UUA_FILTERED=1 ;;
       --node)      _UUA_WANT_NODE=1 _UUA_FILTERED=1 ;;
       --rust)      _UUA_WANT_RUST=1 _UUA_FILTERED=1 ;;
+      --python)    _UUA_WANT_PYTHON=1 _UUA_FILTERED=1 ;;
       --ai)        _UUA_WANT_AI=1 _UUA_FILTERED=1 ;;
 
       --version)
@@ -4284,17 +4823,19 @@ main() {
     _resolve_npm_root
   fi
 
-  # Rust does not depend on the shell's environment the way nvm does;
-  # rustup is only resolved once so the plan and the prefetches see the
-  # one the jobs then use.
+  # Rust and Python do not depend on the shell's environment the way
+  # nvm does; rustup and uv are only resolved once so the plan and the
+  # prefetches see the ones the jobs then use.
   _group_enabled _UUA_WANT_RUST && _load_rustup
+  _group_enabled _UUA_WANT_PYTHON && _load_uv
 
   _plan_build
 
   # A prune-only run whose groups have nothing to prune (only --rust,
   # say) would show an empty board; say so instead.
   if (( _UUA_PRUNE_ONLY && $#_UUA_PLAN == 0 )); then
-    _info "Nothing to prune for the selected groups (Rust toolchains are never removed)"
+    _info "Nothing to prune for the selected groups (Rust toolchains and uv's Python versions are never removed)"
+    return 0
   fi
 
   _prefetch_all

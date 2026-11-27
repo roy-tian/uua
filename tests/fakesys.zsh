@@ -2,8 +2,9 @@
 
 # Builds a fake system for uua under directory $1: stub apt-get, sudo,
 # curl and dpkg-query, an nvm with Node 22 installed and 24 out, npm, Bun,
-# the five AI CLIs and rustup with two toolchains, each with an update
-# waiting and a pause where the real one would download. `make demo` runs
+# the five AI CLIs, rustup with two toolchains and uv with two Python
+# versions and two tools, each with an update waiting and a pause where
+# the real one would download. `make demo` runs
 # uua against it, and the tests drive it; nothing outside $1 is touched.
 # FAKE_SPEED scales the pauses (1 is demo speed). Run uua with the
 # environment `fakesys.zsh $1 env` prints.
@@ -59,6 +60,9 @@ put "$F/latest/@earendil-works/pi-coding-agent" 1.0.0
 put "$F/latest/rustup" 1.29.0
 put "$F/latest/rust-stable" 1.99.0
 put "$F/latest/rust-nightly" 1.104.0-nightly
+put "$F/latest/uv" 0.13.10
+put "$F/latest/uv-pythons" $'cpython-3.14.2-linux-x86_64-gnu\ncpython-3.13.11-linux-x86_64-gnu\ncpython-3.12.12-linux-x86_64-gnu'
+put "$F/latest/uv-tools" $'ruff 0.14.6\npre-commit 4.5.0'
 
 put "$F/db/apt-pending" 12
 put "$F/db/apt-unused" 2
@@ -69,6 +73,9 @@ put "$F/db/agy" 1.5.0
 put "$F/db/rustup" 1.28.0
 put "$F/db/rust-stable" 1.98.0
 put "$F/db/rust-nightly" 1.103.0-nightly
+put "$F/db/uv" 0.13.9
+put "$F/db/uv-pythons" $'cpython-3.13.9-linux-x86_64-gnu\ncpython-3.12.11-linux-x86_64-gnu'
+put "$F/db/uv-tools" $'ruff 0.14.0\npre-commit 4.3.0'
 
 put "$MODS/npm/version" 10.0.0
 put "$MODS/typescript/version" 5.0.0
@@ -174,6 +181,9 @@ case "$url" in
   */rustup/release-stable.toml)
     nap 0.4
     printf "schema-version = '1'\nversion = '%s'\n" "$(cat @F@/latest/rustup)" ;;
+  */versions/main/v1/uv.ndjson)
+    nap 0.4
+    printf '{"version":"%s","date":"2026-11-24T21:15:44Z","artifacts":[]}\n' "$(cat @F@/latest/uv)" ;;
   *)
     exit 22 ;;
 esac
@@ -428,3 +438,65 @@ esac
 EOF
 
 ln -s ../install/global/node_modules/@opencode/cli/bin/opencode "$F/home/.bun/bin/opencode"
+
+
+# uv from its standalone installer, as its receipt says, with two Python
+# versions a patch release behind (a third series it knows of is not
+# installed) and two tools behind their index.
+put "$F/home/.config/uv/uv-receipt.json" \
+  "{\"binaries\":[\"uv\",\"uvx\"],\"install_layout\":\"flat\",\"install_prefix\":\"$F/home/.local/bin\",\"modify_path\":true,\"source\":{\"app_name\":\"uv\",\"name\":\"uv\",\"owner\":\"astral-sh\",\"release_type\":\"github\"},\"version\":\"0.13.9\"}"
+
+script_to "$F/home/.local/bin/uv" <<'EOF'
+#!/bin/sh
+. @F@/lib.sh
+py=@F@/home/.local/share/uv/python
+
+# A build's series: its key without the patch release.
+series() {
+  sed -E 's/^(cpython-[0-9]+\.[0-9]+)\.[0-9]+/\1/'
+}
+
+case "$*" in
+  --version)
+    echo "uv $(cat @F@/db/uv) (2b5d65e61 2026-11-20)" ;;
+  "self update")
+    echo "info: Checking for updates..." >&2
+    nap 0.4
+    for p in 25 50 75 100; do echo "downloading uv $(cat @F@/latest/uv) $p%" >&2; nap 0.15; done
+    echo "success: Upgraded uv from v$(cat @F@/db/uv) to v$(cat @F@/latest/uv)!" >&2
+    cat @F@/latest/uv >@F@/db/uv ;;
+  "python list --managed-python")
+    for k in $(cat @F@/latest/uv-pythons); do
+      grep -qx "$k" @F@/db/uv-pythons || printf '%-50s<download available>\n' "$k"
+    done
+    for k in $(cat @F@/db/uv-pythons); do
+      printf '%-50s%s\n' "$k" "$py/$k/bin/python3"
+    done ;;
+  "python upgrade")
+    have=$(series <@F@/db/uv-pythons)
+    for k in $(cat @F@/latest/uv-pythons); do
+      grep -qx "$k" @F@/db/uv-pythons && continue
+      echo "$have" | grep -qx "$(echo "$k" | series)" || continue
+      echo "Downloading $k (download) (32.7MiB)" >&2
+      for p in 25 50 75 100; do echo "  $p%" >&2; nap 0.15; done
+      echo "$k" >>@F@/db/uv-pythons
+    done ;;
+  "tool list")
+    while read -r name v; do echo "$name v$v"; echo "- $name"; done <@F@/db/uv-tools ;;
+  "tool list --outdated --show-version-specifiers")
+    nap 0.5
+    while read -r name v; do
+      new=$(sed -n "s/^$name //p" @F@/latest/uv-tools)
+      [ "$new" = "$v" ] || { echo "$name v$v [latest: $new]"; echo "- $name"; }
+    done <@F@/db/uv-tools ;;
+  "tool upgrade --all")
+    while read -r name v; do
+      new=$(sed -n "s/^$name //p" @F@/latest/uv-tools)
+      [ "$new" = "$v" ] && continue
+      echo "Resolved 1 package in 0.4s" >&2
+      nap 0.5
+      echo "Updated $name v$v -> v$new" >&2
+    done <@F@/db/uv-tools
+    cp @F@/latest/uv-tools @F@/db/uv-tools ;;
+esac
+EOF

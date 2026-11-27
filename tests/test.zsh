@@ -611,6 +611,444 @@ expect "rust job: absent not counted" "counts:0 0 0 0" "${${(f)out}[-1]}"
 rm -f "$TMP/bin/rustup"
 
 
+# ── uv / Python ─────────────────────────────────────────────
+
+# A home of its own, so the receipt and ~/.local/bin/uv of the machine
+# running the tests stay out of it.
+uv_saved=("$HOME" "${XDG_CONFIG_HOME-}" "${XDG_BIN_HOME-}")
+HOME="$TMP/uvhome"
+unset XDG_CONFIG_HOME XDG_BIN_HOME AXOUPDATER_CONFIG_PATH
+mkdir -p "$HOME/.config/uv"
+
+# The manifest "uv self update" reads, newest release first: from
+# Astral's mirror, from GitHub when that mirror fails, or only from the
+# mirror UV_ASTRAL_MIRROR_URL names.
+stub curl '
+for a; do case "$a" in http*) url=$a ;; esac; done
+echo "$url" >>"'"$TMP"'/curl-urls"
+case "$url" in
+  *releases.astral.sh*) [ -f "'"$TMP"'/astral-down" ] && exit 22 ;;
+esac
+cat "'"$TMP"'/uv-manifest"'
+
+print -l \
+  '{"version":"0.13.10","date":"2026-11-24T21:15:44Z","artifacts":[{"platform":"x86_64-unknown-linux-gnu","variant":"default","url":"https://github.com/astral-sh/uv/releases/download/0.13.10/uv-x86_64-unknown-linux-gnu.tar.gz"}]}' \
+  '{"version":"0.13.9","date":"2026-11-20T10:00:00Z","artifacts":[]}' >"$TMP/uv-manifest"
+
+: >"$TMP/curl-urls"
+expect "uv manifest: the newest release" 0.13.10 "$(_uv_latest)"
+expect "uv manifest: Astral's mirror first" \
+  "https://releases.astral.sh/github/versions/main/v1/uv.ndjson" "$(<"$TMP/curl-urls")"
+
+touch "$TMP/astral-down"
+: >"$TMP/curl-urls"
+expect "uv manifest: GitHub when the mirror fails" 0.13.10 "$(_uv_latest)"
+expect "uv manifest: GitHub's copy" yes \
+  "$(has "$(<"$TMP/curl-urls")" "https://raw.githubusercontent.com/astral-sh/versions/main/v1/uv.ndjson")"
+rm -f "$TMP/astral-down"
+
+UV_ASTRAL_MIRROR_URL=https://nexus.example.com/astral/
+: >"$TMP/curl-urls"
+expect "uv manifest: a mirror of one's own" 0.13.10 "$(_uv_latest)"
+expect "uv manifest: only that mirror" \
+  "https://nexus.example.com/astral/github/versions/main/v1/uv.ndjson" "$(<"$TMP/curl-urls")"
+unset UV_ASTRAL_MIRROR_URL
+
+stub curl 'exit 22'
+expect "uv manifest: unreachable" "" "$(_uv_latest)"
+stub curl 'cat "'"$TMP"'/uv-manifest"'
+
+# A uv stub: its version in a file "self update" replaces, and what
+# the python and tool commands list and change, in files too.
+stub uv '
+d="'"$TMP"'"
+case "$*" in
+  --version) echo "uv $(cat "$d/uv-version") (0dc9556ad 2025-12-30)" ;;
+  "self update")
+    [ -f "$d/uv-self-fail" ] && { echo "error: network down" >&2; exit 1; }
+    echo "info: Checking for updates..." >&2
+    [ -f "$d/uv-self-stuck" ] || echo 0.13.10 >"$d/uv-version"
+    echo "success: Upgraded uv to v0.13.10!" >&2 ;;
+  "python upgrade --help")
+    [ -f "$d/uv-no-python-upgrade" ] && { echo "error: unrecognized subcommand" >&2; exit 2; }
+    echo "Upgrade installed Python versions" ;;
+  "python list --managed-python") cat "$d/uv-pythons" ;;
+  "python upgrade")
+    [ -f "$d/uv-python-fail" ] && { echo "error: download failed" >&2; exit 1; }
+    cp "$d/uv-pythons-after" "$d/uv-pythons" ;;
+  "tool list")
+    [ -f "$d/uv-tools-warn" ] && cat "$d/uv-tools-warn" >&2
+    [ -s "$d/uv-tools" ] || echo "No tools installed" >&2
+    cat "$d/uv-tools" ;;
+  "tool list --outdated --show-version-specifiers")
+    [ -f "$d/uv-tools-warn" ] && cat "$d/uv-tools-warn" >&2
+    cat "$d/uv-tools-outdated" ;;
+  "tool upgrade --all")
+    [ -f "$d/uv-tools-fail" ] && { echo "error: build failed" >&2; exit 1; }
+    cp "$d/uv-tools-after" "$d/uv-tools" ;;
+  *) echo "uv stub: $*" >&2; exit 2 ;;
+esac'
+
+# dpkg owns nothing until a test says it does.
+stub dpkg-query 'exit 1'
+rehash
+
+receipt() {
+  print -r -- "{\"binaries\":[\"uv\",\"uvx\"],\"install_layout\":\"${2:-flat}\",\"install_prefix\":\"$1\",\"modify_path\":true,\"provider\":{\"source\":\"cargo-dist\",\"version\":\"0.30.2\"},\"source\":{\"app_name\":\"uv\",\"name\":\"uv\",\"owner\":\"astral-sh\",\"release_type\":\"github\"},\"version\":\"0.9.21\"}" \
+    >"${3:-$HOME/.config/uv}/uv-receipt.json"
+}
+
+uv_owner() {
+  _uv_owner
+  print -r -- "$REPLY"
+}
+
+# Standalone only when the receipt names where uv runs from, as uv
+# itself decides: directly, or as the prefix of a bin directory.
+receipt "$TMP/bin"
+expect "uv owner: the standalone installer's" native "$(uv_owner)"
+
+receipt "$TMP" hierarchical
+expect "uv owner: a prefix with bin under it" native "$(uv_owner)"
+
+receipt "$HOME/.local/bin"
+expect "uv owner: a receipt for another copy" other "$(uv_owner)"
+
+rm -f "$HOME/.config/uv/uv-receipt.json"
+expect "uv owner: no receipt" other "$(uv_owner)"
+
+mkdir -p "$TMP/xdg-config/uv"
+receipt "$TMP/bin" flat "$TMP/xdg-config/uv"
+expect "uv owner: the receipt under XDG_CONFIG_HOME" native \
+  "$(XDG_CONFIG_HOME="$TMP/xdg-config"; uv_owner)"
+expect "uv owner: AXOUPDATER_CONFIG_PATH overrides" native \
+  "$(AXOUPDATER_CONFIG_PATH="$TMP/xdg-config/uv"; uv_owner)"
+rm -rf "$TMP/xdg-config"
+
+expect "uv owner: not installed" absent "$(PATH="$TMP/empty"; uv_owner)"
+
+stub dpkg-query 'exit 0'
+rehash
+expect "uv owner: apt's" apt "$(uv_owner)"
+stub dpkg-query 'exit 1'
+rehash
+
+# Found on PATH, or where the receipt or the installer's default puts
+# it when the shell has not picked that up.
+find_uv() (
+  PATH="$TMP/empty"
+  _load_uv && command -v uv
+)
+
+mkdir -p "$TMP/uv-prefix" "$HOME/.local/bin"
+cp "$TMP/bin/uv" "$TMP/uv-prefix/uv"
+receipt "$TMP/uv-prefix"
+expect "load uv: from the receipt, off PATH" "$TMP/uv-prefix/uv" "$(find_uv)"
+
+rm -f "$HOME/.config/uv/uv-receipt.json"
+cp "$TMP/bin/uv" "$HOME/.local/bin/uv"
+expect "load uv: the installer's default, off PATH" "$HOME/.local/bin/uv" "$(find_uv)"
+
+rm -rf "$TMP/uv-prefix" "$HOME/.local/bin/uv"
+expect "load uv: nothing to find" "" "$(find_uv)"
+
+# The uv job: self-update against the manifest's release, for the
+# standalone install only.
+receipt "$TMP/bin"
+print 0.9.21 >"$TMP/uv-version"
+
+out="$(job_run _step_uv)"
+expect "uv job: upgraded" yes "$(has "$out" "↑ 0.9.21 → 0.13.10 · upgraded")"
+expect "uv job: counted" "counts:0 1 0 0" "${${(f)out}[-1]}"
+
+out="$(job_run _step_uv)"
+expect "uv job: up to date" yes "$(has "$out" "✓ 0.13.10 · up to date")"
+
+print 0.9.21 >"$TMP/uv-version"
+_UUA_CHECK_ONLY=1
+out="$(job_run _step_uv)"
+expect "uv job: check mode" yes "$(has "$out" "↑ 0.9.21 → 0.13.10 · update available")"
+expect "uv job: check counted" "counts:0 0 1 0" "${${(f)out}[-1]}"
+expect "uv job: check changes nothing" 0.9.21 "$(<"$TMP/uv-version")"
+_UUA_CHECK_ONLY=0
+
+touch "$TMP/uv-self-fail"
+out="$(job_run _step_uv)"
+expect "uv job: self-update failure" yes "$(has "$out" "✗ self-update failed")"
+expect "uv job: its error shown" yes "$(has "$out" "error: network down")"
+expect "uv job: failure counted" "counts:0 0 0 1" "${${(f)out}[-1]}"
+rm -f "$TMP/uv-self-fail"
+
+touch "$TMP/uv-self-stuck"
+out="$(job_run _step_uv)"
+expect "uv job: an update that did not move" yes \
+  "$(has "$out" "✗ update finished but the version is still 0.9.21")"
+rm -f "$TMP/uv-self-stuck"
+
+rm -f "$HOME/.config/uv/uv-receipt.json"
+out="$(job_run _step_uv)"
+expect "uv job: another installer's" yes "$(has "$out" "✓ 0.9.21 · not from the standalone installer")"
+expect "uv job: left alone" 0.9.21 "$(<"$TMP/uv-version")"
+expect "uv job: another installer's counted done" "counts:1 0 0 0" "${${(f)out}[-1]}"
+
+stub dpkg-query 'exit 0'
+rehash
+out="$(job_run _step_uv)"
+expect "uv job: apt's to update" yes "$(has "$out" "✓ 0.9.21 · managed by apt")"
+stub dpkg-query 'exit 1'
+rehash
+
+receipt "$TMP/bin"
+stub curl 'exit 22'
+out="$(job_run _step_uv)"
+expect "uv job: manifest unreachable" yes "$(has "$out" "✗ unable to detect the version")"
+stub curl 'cat "'"$TMP"'/uv-manifest"'
+
+# Off PATH, with no receipt and nothing where the installer would put
+# it.
+rm -f "$HOME/.config/uv/uv-receipt.json"
+out="$(PATH="$TMP/empty"; job_run _step_uv)"
+expect "uv job: not installed" yes "$(has "$out" "– uv not installed")"
+expect "uv job: absent not counted" "counts:0 0 0 0" "${${(f)out}[-1]}"
+
+# The Python job. uv lists every release it can install beside the
+# ones it has: the newest of each series, final releases only, and the
+# patch releases an upgrade replaced, which it keeps. PyPy, which uv
+# does not upgrade, and prereleases, which cannot be ordered, are left
+# out.
+cat >"$TMP/uv-pythons" <<'EOF'
+cpython-3.15.0a3-linux-x86_64-gnu                 <download available>
+cpython-3.15.0a2-linux-x86_64-gnu                 /py/cpython-3.15.0a2-linux-x86_64-gnu/bin/python3.15
+cpython-3.14.2-linux-x86_64-gnu                   <download available>
+cpython-3.14.2+freethreaded-linux-x86_64-gnu      <download available>
+cpython-3.14.1+freethreaded-linux-x86_64-gnu      /py/cpython-3.14.1+freethreaded-linux-x86_64-gnu/bin/python3.14t
+cpython-3.13.11-linux-x86_64-gnu                  <download available>
+cpython-3.13.9-linux-x86_64-gnu                   /py/cpython-3.13.9-linux-x86_64-gnu/bin/python3.13
+cpython-3.12.12-linux-x86_64-gnu                  /py/cpython-3.12.12-linux-x86_64-gnu/bin/python3.12
+cpython-3.12.11-linux-x86_64-gnu                  /py/cpython-3.12.11-linux-x86_64-gnu/bin/python3.12
+pypy-3.11.13-linux-x86_64-gnu                     <download available>
+pypy-3.11.11-linux-x86_64-gnu                     /py/pypy-3.11.11-linux-x86_64-gnu/bin/pypy3.11
+EOF
+
+cat >"$TMP/uv-pythons-after" <<'EOF'
+cpython-3.15.0a3-linux-x86_64-gnu                 <download available>
+cpython-3.15.0a2-linux-x86_64-gnu                 /py/cpython-3.15.0a2-linux-x86_64-gnu/bin/python3.15
+cpython-3.14.2-linux-x86_64-gnu                   <download available>
+cpython-3.14.2+freethreaded-linux-x86_64-gnu      /py/cpython-3.14.2+freethreaded-linux-x86_64-gnu/bin/python3.14t
+cpython-3.14.1+freethreaded-linux-x86_64-gnu      /py/cpython-3.14.1+freethreaded-linux-x86_64-gnu/bin/python3.14t
+cpython-3.13.11-linux-x86_64-gnu                  /py/cpython-3.13.11-linux-x86_64-gnu/bin/python3.13
+cpython-3.13.9-linux-x86_64-gnu                   /py/cpython-3.13.9-linux-x86_64-gnu/bin/python3.13
+cpython-3.12.12-linux-x86_64-gnu                  /py/cpython-3.12.12-linux-x86_64-gnu/bin/python3.12
+cpython-3.12.11-linux-x86_64-gnu                  /py/cpython-3.12.11-linux-x86_64-gnu/bin/python3.12
+pypy-3.11.13-linux-x86_64-gnu                     <download available>
+pypy-3.11.11-linux-x86_64-gnu                     /py/pypy-3.11.11-linux-x86_64-gnu/bin/pypy3.11
+EOF
+
+expect "uv pythons: series, release, installed, key" \
+  "cpython-3.14+freethreaded-linux-x86_64-gnu 3.14.1 1 cpython-3.14.1+freethreaded-linux-x86_64-gnu" \
+  "$(_uv_cpython "$TMP/uv-pythons" | grep 'freethreaded' | grep ' 1 ')"
+expect "uv pythons: no prerelease, no PyPy" nono \
+  "$(has "$(_uv_cpython "$TMP/uv-pythons")" "3.15")$(has "$(_uv_cpython "$TMP/uv-pythons")" "pypy")"
+
+cp "$TMP/uv-pythons" "$TMP/uv-pythons-before"
+
+_UUA_CHECK_ONLY=1
+out="$(job_run _step_python)"
+expect "python job: check mode" yes "$(has "$out" "↑ 2 update(s) available")"
+expect "python job: check details" yes \
+  "$(has "$out" "↑ cpython-3.13.9-linux-x86_64-gnu → 3.13.11")"
+expect "python job: a variant is its own series" yes \
+  "$(has "$out" "↑ cpython-3.14.1+freethreaded-linux-x86_64-gnu → 3.14.2")"
+expect "python job: a replaced release is not behind" no "$(has "$out" "3.12.11")"
+expect "python job: check counted" "counts:0 0 1 0" "${${(f)out}[-1]}"
+expect "python job: check changes nothing" "$(<"$TMP/uv-pythons-before")" "$(<"$TMP/uv-pythons")"
+_UUA_CHECK_ONLY=0
+
+out="$(job_run _step_python)"
+expect "python job: upgraded" yes "$(has "$out" "↑ 2 version(s) upgraded")"
+expect "python job: which, and from what" yes \
+  "$(has "$out" "↑ cpython-3.13.11-linux-x86_64-gnu (from 3.13.9)")"
+expect "python job: the variant too" yes \
+  "$(has "$out" "↑ cpython-3.14.2+freethreaded-linux-x86_64-gnu (from 3.14.1)")"
+expect "python job: counted" "counts:0 1 0 0" "${${(f)out}[-1]}"
+
+out="$(job_run _step_python)"
+expect "python job: nothing to do" yes "$(has "$out" "✓ up to date")"
+expect "python job: up to date counted" "counts:1 0 0 0" "${${(f)out}[-1]}"
+
+_UUA_CHECK_ONLY=1
+out="$(job_run _step_python)"
+expect "python job: check up to date" yes "$(has "$out" "✓ up to date")"
+_UUA_CHECK_ONLY=0
+
+cp "$TMP/uv-pythons-before" "$TMP/uv-pythons"
+touch "$TMP/uv-python-fail"
+out="$(job_run _step_python)"
+expect "python job: upgrade failure" yes "$(has "$out" "✗ upgrade failed")"
+expect "python job: its error shown" yes "$(has "$out" "error: download failed")"
+expect "python job: failure counted" "counts:0 0 0 1" "${${(f)out}[-1]}"
+rm -f "$TMP/uv-python-fail"
+
+grep -v '^cpython-.*/py/' "$TMP/uv-pythons-before" >"$TMP/uv-pythons"
+out="$(job_run _step_python)"
+expect "python job: no CPython from uv" yes "$(has "$out" "– no Python installed by uv")"
+expect "python job: absent not counted" "counts:0 0 0 0" "${${(f)out}[-1]}"
+
+# A uv older than "uv python upgrade" is named as the reason, not left
+# to fail on the unknown subcommand.
+cp "$TMP/uv-pythons-before" "$TMP/uv-pythons"
+touch "$TMP/uv-no-python-upgrade"
+out="$(job_run _step_python)"
+expect "python job: uv too old" yes "$(has "$out" "✗ upgrading Python versions needs a newer uv")"
+expect "python job: uv too old counted" "counts:0 0 0 1" "${${(f)out}[-1]}"
+rm -f "$TMP/uv-no-python-upgrade"
+
+# The tools job: what moved is read from the listings before and after
+# the upgrade, whatever uv says while it runs.
+cat >"$TMP/uv-tools" <<'EOF'
+black v24.2.0
+- black
+- blackd
+cowsay v5.0
+- cowsay
+ruff v0.6.0
+- ruff
+EOF
+
+cat >"$TMP/uv-tools-after" <<'EOF'
+black v24.3.0
+- black
+- blackd
+cowsay v6.1
+- cowsay
+ruff v0.6.0
+- ruff
+EOF
+
+expect "uv tools: name and version" $'black 24.2.0\ncowsay 5.0\nruff 0.6.0' \
+  "$(_uv_tools "$TMP/uv-tools")"
+
+cp "$TMP/uv-tools" "$TMP/uv-tools-before"
+out="$(job_run _step_uv_tools)"
+expect "tools job: upgraded" yes "$(has "$out" "↑ 2 tool(s) upgraded")"
+expect "tools job: which" yesyes \
+  "$(has "$out" "↑ black 24.2.0 → 24.3.0")$(has "$out" "↑ cowsay 5.0 → 6.1")"
+expect "tools job: the pinned one not named" no "$(has "$out" "ruff")"
+expect "tools job: counted" "counts:0 1 0 0" "${${(f)out}[-1]}"
+
+out="$(job_run _step_uv_tools)"
+expect "tools job: nothing to do" yes "$(has "$out" "✓ up to date")"
+
+cp "$TMP/uv-tools-before" "$TMP/uv-tools"
+touch "$TMP/uv-tools-fail"
+out="$(job_run _step_uv_tools)"
+expect "tools job: upgrade failure" yes "$(has "$out" "✗ upgrade failed")"
+expect "tools job: its error shown" yes "$(has "$out" "error: build failed")"
+rm -f "$TMP/uv-tools-fail"
+
+# --check: a tool is behind when its index has a newer release, a
+# requirement it was installed with shown beside it, except when that
+# requirement rules the upgrade out: a pin to one release, or a direct
+# reference, which never moves to an index release.
+cat >"$TMP/uv-tools-outdated" <<'EOF'
+black v24.2.0 [latest: 24.3.0]
+- black
+- blackd
+cowsay v5.0 [required: >=5] [latest: 6.1]
+- cowsay
+httpie v3.2.1 [required: @ git+https://github.com/httpie/cli] [latest: 3.2.4]
+- http
+ruff v0.6.0 [required: ==0.6.0] [latest: 0.9.1]
+- ruff
+EOF
+
+print 0.13.10 >"$TMP/uv-version"
+_UUA_CHECK_ONLY=1
+out="$(job_run _step_uv_tools)"
+expect "tools job: check mode" yes "$(has "$out" "↑ 2 update(s) available")"
+expect "tools job: check details" yes "$(has "$out" "↑ black 24.2.0 → 24.3.0")"
+expect "tools job: a range counted, shown" yes \
+  "$(has "$out" "↑ cowsay 5.0 → 6.1 (required: >=5)")"
+expect "tools job: a pin named" yes \
+  "$(has "$out" "· ruff 0.6.0: 0.9.1 is out; pinned to ==0.6.0")"
+expect "tools job: a direct reference named" yes \
+  "$(has "$out" "· httpie 3.2.1: 3.2.4 is on its index; installed from git+https://github.com/httpie/cli")"
+expect "tools job: check counted" "counts:0 0 1 0" "${${(f)out}[-1]}"
+expect "tools job: check changes nothing" "$(<"$TMP/uv-tools-before")" "$(<"$TMP/uv-tools")"
+
+grep -vE 'black|cowsay' "$TMP/uv-tools-outdated" >"$TMP/uv-tools-outdated.new"
+mv "$TMP/uv-tools-outdated.new" "$TMP/uv-tools-outdated"
+out="$(job_run _step_uv_tools)"
+expect "tools job: only a pin and a reference behind" yes "$(has "$out" "✓ up to date")"
+expect "tools job: still named" yes "$(has "$out" "· ruff 0.6.0: 0.9.1 is out")"
+expect "tools job: up to date counted" "counts:1 0 0 0" "${${(f)out}[-1]}"
+
+# A pin with a wildcard or a second clause is a range.
+print -l 'ruff v0.6.0 [required: ==0.6.*] [latest: 0.9.1]' '- ruff' >"$TMP/uv-tools-outdated"
+out="$(job_run _step_uv_tools)"
+expect "tools job: a wildcard pin counted" yes "$(has "$out" "↑ ruff 0.6.0 → 0.9.1 (required: ==0.6.*)")"
+
+# A tool uv cannot read is left out of the listings, with a warning.
+print -r -- 'warning: Tool `cowsay` environment not found (run `uv tool install cowsay --reinstall` to reinstall)' \
+  >"$TMP/uv-tools-warn"
+out="$(job_run _step_uv_tools)"
+expect "tools job: an unreadable tool warned of" yes \
+  "$(has "$out" "⚠ Tool \`cowsay\` environment not found")"
+rm -f "$TMP/uv-tools-warn"
+
+print 0.10.9 >"$TMP/uv-version"
+out="$(job_run _step_uv_tools)"
+expect "tools job: check needs a newer uv" yes \
+  "$(has "$out" "✗ checking for tool updates needs uv 0.10.10 or later (this is 0.10.9)")"
+_UUA_CHECK_ONLY=0
+
+: >"$TMP/uv-tools"
+out="$(job_run _step_uv_tools)"
+expect "tools job: no tools" yes "$(has "$out" "– no tools installed")"
+expect "tools job: absent not counted" "counts:0 0 0 0" "${${(f)out}[-1]}"
+
+# Every tool unreadable: an empty list, but not "none installed".
+print -r -- 'warning: Tool `cowsay` environment not found (run `uv tool install cowsay --reinstall` to reinstall)' \
+  >"$TMP/uv-tools-warn"
+out="$(job_run _step_uv_tools)"
+expect "tools job: every tool unreadable" yes "$(has "$out" "✗ unable to read the installed tools")"
+expect "tools job: uv's warning shown" yes "$(has "$out" "environment not found")"
+expect "tools job: unreadable counted failed" "counts:0 0 0 1" "${${(f)out}[-1]}"
+rm -f "$TMP/uv-tools-warn"
+
+# The plan: the Python versions and the tools wait for uv, and uv for
+# apt when apt owns it.
+python_plan() {
+  _UUA_PLAN=() _UUA_J_NAME=() _UUA_J_GROUP=() _UUA_J_DEPS=() _UUA_J_OWNER=()
+  _UUA_FILTERED=1 _UUA_WANT_PYTHON=1
+  _plan_build
+}
+
+receipt "$TMP/bin"
+python_plan
+expect "plan: the Python group's jobs" "uv python uv-tools" "$_UUA_PLAN"
+expect "plan: uv on its own" "" "$_UUA_J_DEPS[uv]"
+expect "plan: python after uv" uv "$_UUA_J_DEPS[python]"
+expect "plan: uv tools after uv" uv "$_UUA_J_DEPS[uv-tools]"
+expect "plan: the standalone uv" native "$_UUA_J_OWNER[uv]"
+
+stub dpkg-query 'exit 0'
+rehash
+python_plan
+expect "plan: apt's uv after apt" apt "$_UUA_J_DEPS[uv]"
+
+rm -f "$TMP/bin/dpkg-query" "$TMP/bin/uv"
+rehash
+expect "plan: without uv, nothing shown" "absent absent absent" \
+  "$(PATH="$TMP/empty"; python_plan; print -r -- "$_UUA_J_OWNER[uv] $_UUA_J_OWNER[python] $_UUA_J_OWNER[uv-tools]")"
+_UUA_FILTERED=0 _UUA_WANT_PYTHON=0
+
+HOME="$uv_saved[1]"
+[[ -n "$uv_saved[2]" ]] && export XDG_CONFIG_HOME="$uv_saved[2]"
+[[ -n "$uv_saved[3]" ]] && export XDG_BIN_HOME="$uv_saved[3]"
+unset uv_saved
+
+
 # ── Pruning ─────────────────────────────────────────────────
 
 export CODEX_HOME="$TMP/codex"
@@ -768,6 +1206,7 @@ prune_plan() {
   _UUA_PLAN=() _UUA_J_NAME=() _UUA_J_GROUP=() _UUA_J_DEPS=() _UUA_J_FUNC=() _UUA_J_OWNER=()
   _UUA_PRUNE_ONLY=1 _UUA_FILTERED=1
   _UUA_WANT_APT="$1" _UUA_WANT_NODE="$2" _UUA_WANT_RUST="$3" _UUA_WANT_AI="$4"
+  _UUA_WANT_PYTHON="${5:-0}"
   _plan_build
 }
 
@@ -782,13 +1221,16 @@ expect "plan: prune-only node alone" 1 "$#_UUA_PLAN"
 prune_plan 0 0 1 0
 expect "plan: prune-only rust has nothing" 0 "$#_UUA_PLAN"
 
+prune_plan 0 0 0 0 1
+expect "plan: prune-only python has nothing" 0 "$#_UUA_PLAN"
+
 prune_plan 0 0 0 1
 expect "plan: prune-only ai" "ai-codex _job_ai_prune codex" "$_UUA_PLAN[1] ${_UUA_J_FUNC[ai-codex]}"
 expect "plan: prune-only ai just codex" 1 "$#_UUA_PLAN"
 
 _UUA_PRUNE_ONLY=0 _UUA_FILTERED=0
 _UUA_WANT_APT=0 _UUA_WANT_NODE=0 _UUA_WANT_RUST=0 _UUA_WANT_AI=0
-_UUA_PRUNE=0
+_UUA_WANT_PYTHON=0 _UUA_PRUNE=0
 
 rm -f "$TMP/bin/codex"
 unset CODEX_HOME releases
@@ -1165,6 +1607,11 @@ expect "cli: prune-only rust exits clean" 0 $?
 expect "cli: prune-only rust says so" yes \
   "$(has "$out" "Nothing to prune for the selected groups")"
 
+out="$(zsh "$ROOT/uua" --prune-only --python 2>/dev/null)"
+expect "cli: prune-only python exits clean" 0 $?
+expect "cli: prune-only python says why" yes \
+  "$(has "$out" "uv's Python versions are never removed")"
+
 stub claude 'echo "1.0.0 (Claude Code)"'
 stub curl 'printf 2.0.0'
 
@@ -1276,13 +1723,19 @@ fake_run() {
 F="$TMP/fake"
 out="$(fake_run "$F" FAKE_SPEED=0.1 zsh "$ROOT/uua" --prune)"
 expect "run: succeeds" 0 $?
-expect "run: the header, without the version" "UUA · 14 jobs" "${${(f)out}[1]}"
+expect "run: the header, without the version" "UUA · 17 jobs" "${${(f)out}[1]}"
 
 mods="$F/home/.nvm/versions/node/v24.1.0/lib/node_modules"
 expect "run: every tool upgraded" "0 1.2.0 2.1.0 1.6.0 1.0.0 10.2.0 5.1.0" \
   "$(<"$F/db/apt-pending") $(<"$F/db/bun") $(<"$F/db/claude") $(<"$F/db/agy") $(<"$mods/@earendil-works/pi-coding-agent/version") $(<"$mods/npm/version") $(<"$mods/typescript/version")"
 expect "run: rustup and both toolchains upgraded" "1.29.0 1.99.0 1.104.0-nightly" \
   "$(<"$F/db/rustup") $(<"$F/db/rust-stable") $(<"$F/db/rust-nightly")"
+expect "run: uv upgraded" 0.13.10 "$(<"$F/db/uv")"
+expect "run: both Python versions upgraded, the old ones kept" \
+  "cpython-3.12.11 cpython-3.12.12 cpython-3.13.11 cpython-3.13.9" \
+  "${(j: :)${(@o)${(@f)$(sed 's/-linux.*//' "$F/db/uv-pythons")}}}"
+expect "run: the series not installed left out" no "$(has "$(<"$F/db/uv-pythons")" 3.14)"
+expect "run: both uv tools upgraded" $'ruff 0.14.6\npre-commit 4.5.0' "$(<"$F/db/uv-tools")"
 expect "run: bun globals and bun's CLI" yes \
   "$(grep -q 4.1.0 "$F/home/.bun/install/global/node_modules/typescript-language-server/package.json" &&
      grep -q 1.1.0 "$F/home/.bun/install/global/node_modules/@opencode/cli/package.json" && print yes)"
@@ -1301,6 +1754,8 @@ expect "run: Pi after npm"        yes "$(before npm Pi)"
 expect "run: OpenCode after bun"  yes "$(before bun OpenCode)"
 expect "run: bun -g after node"   yes "$(before node "bun -g")"
 expect "run: rust after rustup"   yes "$(before rustup rust)"
+expect "run: python after uv"     yes "$(before uv python)"
+expect "run: uv tools after uv"   yes "$(before uv "uv tools")"
 expect "run: prune last"          prune "$order[-1]"
 expect "run: jobs overlapped" yes \
   "$([[ "$out" =~ '([0-9.]+)× in parallel' ]] && (( match[1] > 1.5 )) && print yes)"
@@ -1326,8 +1781,8 @@ expect "prune-only: the old Node release removed" "v22.0.0" \
   "$(ls "$F/home/.nvm/versions/node")"
 expect "prune-only: the stale Codex releases removed" "cur" "$(ls "$codexrel")"
 expect "prune-only: the unused APT packages removed" 0 "$(<"$F/db/apt-unused")"
-expect "prune-only: nothing updated" "12 2.0.0 1.28.0" \
-  "$(<"$F/db/apt-pending") $(<"$F/db/claude") $(<"$F/db/rustup")"
+expect "prune-only: nothing updated" "12 2.0.0 1.28.0 0.13.9" \
+  "$(<"$F/db/apt-pending") $(<"$F/db/claude") $(<"$F/db/rustup") $(<"$F/db/uv")"
 
 # --check --prune-only: reports the removals, removes nothing.
 prune_fixture
@@ -1350,6 +1805,16 @@ expect "check: rust exits 100 when updates exist" 100 $?
 expect "check: rustup reported" yes "$(has "$out" "1.28.0 → 1.29.0 · update available")"
 expect "check: toolchains reported" yes "$(has "$out" "2 update(s) available")"
 expect "check: nothing installed" "1.28.0 1.98.0" "$(<"$F/db/rustup") $(<"$F/db/rust-stable")"
+
+# The same for the Python group.
+out="$(fake_run "$F" FAKE_SPEED=0.1 zsh "$ROOT/uua" --check --python)"
+expect "check: python exits 100 when updates exist" 100 $?
+expect "check: uv reported" yes "$(has "$out" "0.13.9 → 0.13.10 · update available")"
+expect "check: Python versions reported" yes \
+  "$(has "$out" "cpython-3.13.9-linux-x86_64-gnu → 3.13.11")"
+expect "check: uv tools reported" yes "$(has "$out" "ruff 0.14.0 → 0.14.6")"
+expect "check: python nothing installed" "0.13.9 2 ruff 0.14.0" \
+  "$(<"$F/db/uv") $(grep -c . "$F/db/uv-pythons") $(head -n 1 "$F/db/uv-tools")"
 
 # Stopped halfway: model APT's protected dpkg phase by ignoring INT.
 # It must finish the command it is running and start nothing more.
