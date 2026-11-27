@@ -4,7 +4,7 @@ SCRIPT := $(CURDIR)/uua
 
 SPEED ?= 1
 
-.PHONY: check test demo install link uninstall
+.PHONY: check test demo demo-svg install link uninstall
 
 # Syntax-check the script without running it.
 check:
@@ -26,6 +26,12 @@ demo:
 	  env -i $$(zsh tests/fakesys.zsh "$$dir" env) TERM="$$TERM" LANG="$${LANG:-C.UTF-8}" \
 	    FAKE_SPEED=$(SPEED) zsh $(SCRIPT) --prune; \
 	  rm -rf "$$dir"
+
+# Re-record assets/demo.svg, the README's demo: the same run, on a pty,
+# through a terminal emulator, with the font embedded. uv brings the
+# Python packages; the font is downloaded once into ~/.cache/uua.
+demo-svg:
+	uv run --script tools/demo_svg.py
 
 # Copy into $(BINDIR), independent of this checkout. The rm first keeps
 # install from writing through a symlink left by `make link`.
