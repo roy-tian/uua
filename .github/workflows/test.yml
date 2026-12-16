@@ -1,0 +1,33 @@
+name: Offline tests
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, macos-15-intel]
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Zsh on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zsh
+      - name: Test with system Zsh
+        env:
+          TERM: xterm-256color
+          LANG: en_US.UTF-8
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            export PATH="/bin:/usr/bin:/usr/sbin:$PATH"
+          else
+            export LANG=C.UTF-8
+          fi
+          make test

@@ -16,7 +16,11 @@ as_root() {
 }
 
 main() {
-  [ "$(uname -s)" = Linux ] || fail 'Only Linux is supported (not macOS).'
+  os=$(uname -s)
+  case "$os" in
+    Linux|Darwin) ;;
+    *) fail "Unsupported system: $os. UUA requires Linux or macOS." ;;
+  esac
   [ -n "${HOME:-}" ] || fail 'HOME is not set.'
   [ -z "${SUDO_USER:-}" ] || [ "$SUDO_USER" = root ] ||
     fail 'Run without sudo; only dependency installation needs elevated privileges.'
@@ -24,8 +28,15 @@ main() {
   packages=''
   command -v zsh >/dev/null 2>&1 || packages="$packages zsh"
   command -v curl >/dev/null 2>&1 || packages="$packages curl"
-  command -v flock >/dev/null 2>&1 || packages="$packages util-linux"
-  command -v timeout >/dev/null 2>&1 || packages="$packages coreutils"
+  if [ "$os" = Linux ]; then
+    command -v flock >/dev/null 2>&1 || packages="$packages util-linux"
+    command -v timeout >/dev/null 2>&1 || packages="$packages coreutils"
+  else
+    for tool in ps pgrep; do
+      command -v "$tool" >/dev/null 2>&1 || packages="$packages $tool"
+    done
+    [ -z "$packages" ] || fail "Missing macOS commands:$packages. Check your PATH."
+  fi
   if [ -n "$packages" ]; then
     command -v apt-get >/dev/null 2>&1 ||
       fail "Install these packages with your package manager, then retry:$packages"
@@ -41,6 +52,10 @@ main() {
   fi
   zsh -fc 'autoload -Uz is-at-least; is-at-least 5.0 "$ZSH_VERSION"' ||
     fail 'zsh 5.0 or newer is required.'
+  if [ "$os" = Darwin ]; then
+    zsh -fc 'zmodload zsh/system && zsystem supports flock' ||
+      fail 'macOS requires a zsh with zsystem flock support.'
+  fi
 
   bindir="$HOME/.local/bin"
   mkdir -p "$bindir"
@@ -63,7 +78,11 @@ main() {
   esac
   chmod 755 "$tmp"
   # Replace a previous file or development symlink, never its target.
-  mv -fT -- "$tmp" "$bindir/uua"
+  if [ "$os" = Darwin ]; then
+    mv -fh "$tmp" "$bindir/uua"
+  else
+    mv -fT -- "$tmp" "$bindir/uua"
+  fi
 
   # Persist PATH for the user's shell. The line is safe to source repeatedly.
   case "${SHELL:-}" in

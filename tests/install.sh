@@ -15,15 +15,21 @@ on_exit() {
 }
 trap on_exit 0
 passed=0
+host=$(uname -s)
 
 setup() {
   home="$TMP/home-$passed"
   bin="$TMP/bin-$passed"
   mkdir -p "$home" "$bin"
-  for tool in mkdir mktemp rm grep dirname chmod mv zsh flock timeout; do
+  for tool in mkdir mktemp rm grep dirname chmod mv zsh ps pgrep; do
     ln -s "$(command -v "$tool")" "$bin/$tool"
   done
-  printf '#!/bin/sh\nprintf "%%s\\n" "${FAKE_OS:-Linux}"\n' >"$bin/uname"
+  if [ "$host" = Linux ]; then
+    for tool in flock timeout; do
+      ln -s "$(command -v "$tool")" "$bin/$tool"
+    done
+  fi
+  printf '#!/bin/sh\nprintf "%%s\\n" "${FAKE_OS:-%s}"\n' "$host" >"$bin/uname"
   printf '#!/bin/sh\necho 1000\n' >"$bin/id"
   cat >"$bin/curl" <<'STUB'
 #!/bin/sh
@@ -88,15 +94,38 @@ for mode in fail empty invalid wrong; do
 done
 
 setup
-if run FAKE_OS=Darwin; then exit 1; fi
+if run FAKE_OS=FreeBSD; then exit 1; fi
 [ ! -e "$home/.local/bin/uua" ]
 ok 'reject unsupported OS'
+
+setup
+if [ "$host" = Linux ]; then
+  rm "$bin/flock" "$bin/timeout" "$bin/mv"
+  cat >"$bin/mv" <<'STUB'
+#!/bin/sh
+[ "$1" = -fh ] || exit 1
+shift
+exec /bin/mv -fT "$@"
+STUB
+  chmod +x "$bin/mv"
+fi
+run FAKE_OS=Darwin SHELL=/bin/zsh
+cmp "$ROOT/uua" "$home/.local/bin/uua"
+grep -q 'UUA: user-local commands' "$home/.zshrc"
+ok 'macOS install without Homebrew, flock, timeout or sudo'
+
+setup
+rm "$bin/pgrep"
+if run FAKE_OS=Darwin; then exit 1; fi
+grep -q 'Missing macOS commands: pgrep' "$home/output"
+ok 'macOS reports missing system utilities'
 
 setup
 if run SUDO_USER=someone; then exit 1; fi
 grep -q 'Run without sudo' "$home/output"
 ok 'reject sudo installation into the wrong HOME'
 
+if [ "$host" = Linux ]; then
 setup
 rm "$bin/zsh"
 if run; then exit 1; fi
@@ -126,6 +155,7 @@ run REAL_ZSH="$(command -v zsh)" REAL_FLOCK="$(command -v flock)"
 grep -qx 'apt-get install -y zsh util-linux' "$home/apt-log"
 [ -x "$home/.local/bin/uua" ]
 ok 'install only missing packages; stop on APT failure'
+fi
 
 setup
 run SHELL=/bin/zsh ZDOTDIR="$home/custom-zsh"

@@ -17,7 +17,7 @@ if [[ "${2:-}" == env ]]; then
   print -r -- "HOME=$F/home"
   print -r -- "NVM_DIR=$F/home/.nvm"
   print -r -- "XDG_STATE_HOME=$F/state"
-  print -r -- "PATH=$F/bin:$F/home/.local/bin:$F/home/.bun/bin:/usr/bin:/bin"
+  print -r -- "PATH=$F/bin:$F/home/.local/bin:$F/home/.bun/bin:/usr/bin:/bin:/usr/sbin"
   exit 0
 fi
 
@@ -113,7 +113,10 @@ EOF
 
 script_to "$F/bin/uname" <<'EOF'
 #!/bin/sh
-echo x86_64
+case "$1" in
+  -s) if [ -n "$FAKE_OS" ]; then echo "$FAKE_OS"; else /usr/bin/uname -s; fi ;;
+  *) echo "${FAKE_ARCH:-x86_64}" ;;
+esac
 EOF
 
 
@@ -188,7 +191,7 @@ case "$url" in
   */codex/channels/latest)
     nap 0.6
     printf '{"tag_name": "rust-v%s"}\n' "$(cat @F@/latest/codex)" ;;
-  */manifests/linux_*.json)
+  */manifests/linux_*.json|*/manifests/darwin_*.json)
     nap 0.5
     printf '{"version": "%s"}\n' "$(cat @F@/latest/agy)" ;;
   */claude-code-releases/latest)
@@ -210,11 +213,11 @@ EOF
 script_to "$F/home/.nvm/nvm.sh" <<'EOF'
 _fake_resolve() {
   case "$1" in
-    'lts/*') ls "$NVM_DIR/versions/node" | sort -V | tail -n 1 ;;
+    'lts/*') ls "$NVM_DIR/versions/node" | sort -t v -k2,2n | tail -n 1 ;;
     default) _fake_resolve "$(cat "$NVM_DIR/alias/default" 2>/dev/null)" ;;
     '') echo N/A ;;
     *)
-      _fake_d=$(ls "$NVM_DIR/versions/node" | grep "^v${1#v}" | sort -V | tail -n 1)
+      _fake_d=$(ls "$NVM_DIR/versions/node" | grep "^v${1#v}" | sort -t v -k2,2n | tail -n 1)
       echo "${_fake_d:-N/A}" ;;
   esac
 }
@@ -307,7 +310,7 @@ EOF
 script_to "$MODS/@earendil-works/pi-coding-agent/cli.sh" <<'EOF'
 #!/bin/sh
 . @F@/lib.sh
-dir=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+dir=$(cd "$(dirname "$0")/$(dirname "$(readlink "$0")")" && pwd)
 
 case "$1 $2" in
   "--version ") cat "$dir/version" ;;
@@ -392,7 +395,7 @@ EOF
 script_to "$BUNG/node_modules/@opencode/cli/bin/opencode" <<'EOF'
 #!/bin/sh
 . @F@/lib.sh
-dir=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+dir=$(cd "$(dirname "$0")/$(dirname "$(readlink "$0")")/.." && pwd)
 
 case "$1" in
   --version) sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$dir/package.json" ;;

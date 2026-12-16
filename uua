@@ -2,20 +2,20 @@
 
 # uua — Universal Update All
 #
-# Updates APT packages, Node.js (through nvm), npm, Bun, the global
+# Updates APT or Homebrew packages, Node.js (through nvm), npm, Bun, the global
 # npm/bun packages, rustup with the Rust toolchains it manages, uv with
 # the Python versions and tools it manages, Oh My Zsh with the plugins
 # cloned into it and a set of AI coding CLIs in one run. Every step is
 # a job that starts the moment the jobs it builds on have finished, so
 # everything that can run at the same time does:
 #
-#   apt ─────────────────────────→ AI CLIs installed by apt
+#   apt / brew ──────────────────→ tools installed by that manager
 #   node ─→ npm ─→ npm -g
 #               └────────────────→ AI CLIs installed by npm
 #   bun ──→ bun -g (after node too)
 #       └────────────────────────→ AI CLIs installed by bun
-#   rustup (after apt, when apt installed it) ─→ rust toolchains
-#   uv (after apt, when apt installed it) ─→ python versions
+#   rustup (after apt or brew if managed) ─→ rust toolchains
+#   uv (after apt or brew if managed) ─────→ python versions
 #                                         └─→ uv tools
 #   oh-my-zsh, omz plugins, from the start
 #   AI CLIs with installers of their own, from the start
@@ -26,7 +26,13 @@
 # have is not shown. `uua --help` is the reference for the options,
 # what gets removed, and exit status.
 
-UUA_VERSION="0.1.9"
+UUA_VERSION="0.2.0"
+_UUA_OS="$(uname -s)"
+_UUA_BREW_BIN=""
+_UUA_BREW_STANDARD=(/opt/homebrew /usr/local)
+_UUA_BREW_PREFIX=""
+_UUA_CELLAR=""
+_UUA_CASKROOM=""
 
 autoload -Uz is-at-least
 zmodload zsh/datetime
@@ -48,10 +54,12 @@ _UUA_KEEP_LOGS=0
 _UUA_NO_COLOR=0
 _UUA_VERBOSE=0
 
-# Group filters: --apt / --node / --rust / --python / --zsh / --ai
+# Group filters: --apt / --brew / --cask / --node / --rust / --python / --zsh / --ai
 # select the group(s) to run; _UUA_FILTERED marks that at least one was
 # given.
 _UUA_WANT_APT=0
+_UUA_WANT_BREW=0
+_UUA_WANT_CASK=0
 _UUA_WANT_NODE=0
 _UUA_WANT_RUST=0
 _UUA_WANT_PYTHON=0
@@ -329,6 +337,12 @@ _forget_child() {
 _is_my_child() {
   local stat
 
+  if [[ "$_UUA_OS" == Darwin ]]; then
+    stat="$(ps -p "$1" -o ppid= 2>/dev/null)" || return 1
+    [[ "${stat//[[:space:]]/}" == "$$" ]]
+    return
+  fi
+
   [[ -r "/proc/$1/stat" ]] || return 1
   stat="$(<"/proc/$1/stat")"
 
@@ -345,7 +359,7 @@ _children() {
   local f
 
   reply=()
-  files=(/proc/$1/task/*/children(N))
+  [[ "$_UUA_OS" == Linux ]] && files=(/proc/$1/task/*/children(N))
 
   if (( $#files )); then
     for f in $files; do
@@ -497,6 +511,44 @@ _verbose_filter() {
 }
 
 
+# BSD tail has no --pid. Keep a descriptor per log, including ones
+# created after this follower starts. Hold partial lines until the
+# next read and make one final pass after the writer finishes.
+_follow_darwin() {
+  local marker="$1" parent="$2" file name chunk line fd
+  local -a fds pending
+  local -i i done=0
+  shift 2
+
+  while (( ! done )); do
+    [[ -e "$marker" ]] && kill -0 "$parent" 2>/dev/null || done=1
+    i=0
+    for file; do
+      (( ++i ))
+      if [[ -z "$fds[i]" ]]; then
+        [[ -r "$file" ]] || continue
+        exec {fd}<"$file" || continue
+        fds[i]=$fd
+      fi
+      name="${file:t}"
+      name="${${name%.err}%.log}"
+      while sysread -i "$fds[i]" -s 65536 chunk; do
+        pending[i]+="$chunk"
+        [[ "$pending[i]" == *$'\n'* ]] || continue
+        for line in "${(@f)${pending[i]%$'\n'*}}"; do
+          [[ -n "$line" ]] && print -r -- "   ${C_DIM}[$name] $line$C_RESET"
+        done
+        pending[i]="${pending[i]##*$'\n'}"
+      done
+      if (( done )) && [[ -n "$pending[i]" ]]; then
+        print -r -- "   ${C_DIM}[$name] $pending[i]$C_RESET"
+      fi
+    done
+    (( done )) || _tick
+  done
+}
+
+
 # Streams logs $@ as they grow, until _follow_stop. -F picks up logs
 # that do not exist yet; tail exits once the sentinel is gone, after
 # printing what is left, so nothing is cut off.
@@ -504,6 +556,16 @@ _follow_start() {
   local name="${1:t}"
 
   name="${name%.log}"
+
+  if [[ "$_UUA_OS" == Darwin ]]; then
+    _UUA_FOLLOW_MARKER="$1.following"
+    : >"$_UUA_FOLLOW_MARKER"
+    local parent=$sysparams[pid]
+    _follow_darwin "$_UUA_FOLLOW_MARKER" "$parent" "$@" >>"${_UUA_STREAM:-/dev/stdout}" &
+    _UUA_FOLLOW=($!)
+    _UUA_CHILD_PIDS+=($!)
+    return 0
+  fi
 
   sleep infinity &
   _UUA_FOLLOW=($!)
@@ -521,7 +583,11 @@ _follow_stop() {
 
   (( $#_UUA_FOLLOW )) || return 0
 
-  kill "$_UUA_FOLLOW[1]" 2>/dev/null
+  if [[ "$_UUA_OS" == Darwin ]]; then
+    rm -f -- "$_UUA_FOLLOW_MARKER"
+  else
+    kill "$_UUA_FOLLOW[1]" 2>/dev/null
+  fi
 
   for pid in $_UUA_FOLLOW; do
     wait "$pid" 2>/dev/null
@@ -702,8 +768,11 @@ _finish_upgrade() {
 _npm_latest() {
   [[ -n "$1" ]] || return 1
 
-  timeout "$_UUA_QUERY_LIMIT" npm view "$1" version --silent 2>/dev/null |
-    head -n 1
+  if [[ "$_UUA_OS" == Darwin ]]; then
+    _limited "$_UUA_QUERY_LIMIT" npm view "$1" version --silent 2>/dev/null | head -n 1
+  else
+    timeout "$_UUA_QUERY_LIMIT" npm view "$1" version --silent 2>/dev/null | head -n 1
+  fi
 }
 
 
@@ -723,7 +792,7 @@ _codex_latest() {
 # Antigravity CLI updates from its own per-platform release manifest,
 # choosing the _musl variant the same way "agy update" does.
 _agy_latest() {
-  local arch suffix=""
+  local arch suffix="" os=linux
 
   command -v curl >/dev/null 2>&1 || return 1
 
@@ -733,7 +802,9 @@ _agy_latest() {
     *)             return 1 ;;
   esac
 
-  if [[ -e "$_UUA_LIB_DIR/libc.musl-x86_64.so.1" ||
+  if [[ "$_UUA_OS" == Darwin ]]; then
+    os=darwin
+  elif [[ -e "$_UUA_LIB_DIR/libc.musl-x86_64.so.1" ||
     -e "$_UUA_LIB_DIR/libc.musl-aarch64.so.1" ]] ||
     { command -v ldd >/dev/null 2>&1 && ldd --version 2>&1 | grep -qi musl }
   then
@@ -741,7 +812,7 @@ _agy_latest() {
   fi
 
   curl -fsSL --max-time 20 --retry 2 \
-    "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_${arch}${suffix}.json" 2>/dev/null |
+    "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/${os}_${arch}${suffix}.json" 2>/dev/null |
     grep -Eo '"version"[[:space:]]*:[[:space:]]*"v?[^"]+"' |
     grep -Eo "$_UUA_VER_RE" |
     head -n 1
@@ -952,12 +1023,53 @@ _fetch() {
 # Ownership, use and locks
 # ─────────────────────────────────────────────────────────────
 
+# Return 0 for a match, 1 for a complete scan without one, 2 for
+# indeterminate. Apple's lsof escapes bytes even in field output.
+_darwin_usage() {
+  local LC_ALL=C dir="$1" listing field exe
+  local escapes='^([^\\]|\\(\\|[bfnrt]|x[[:xdigit:]]{2}))*$'
+  local -i seen=0 need_name=0
+  # Other control bytes can be rendered as ambiguous caret notation.
+  [[ "$dir" != *[[:cntrl:]]* ]] || return 2
+  listing="$(LC_ALL=C lsof -nP -a -u "$UID" -d txt -Fn 2>&1)" || return 2
+  for field in "${(@f)listing}"; do
+    case "$field" in
+      p<->) (( need_name )) && return 2; need_name=1; continue ;;
+      ftxt) need_name=1; continue ;;
+      n/*) exe="${field#n}" ;;
+      *) return 2 ;;
+    esac
+    if [[ "$exe" == *\\* ]]; then
+      [[ "$exe" =~ $escapes && "$exe" != *'\x00'* ]] || return 2
+      printf -v exe '%b' "$exe" || return 2
+    fi
+    [[ "$exe" == "$dir"/* || "$exe" == "/System/Volumes/Data$dir"/* ]] && return 0
+    seen=1 need_name=0
+  done
+  (( seen && ! need_name )) || return 2
+  return 1
+}
+
+
 # True when a running process executes a file under directory $1: a live
 # session still loads files from its own release, so that release must
 # not be removed underneath it.
 _in_use() {
   local dir="${1:A}"
   local exe
+
+  if [[ "$_UUA_OS" == Darwin ]]; then
+    # macOS reports executable mappings as txt. Inspect the user's
+    # processes only. A failed or incomplete scan cannot authorize a
+    # removal. Keep diagnostics out of the counts returned by prune.
+    _darwin_usage "$dir" && return 0
+    (( $? == 1 )) && return 1
+    if [[ -n "$_UUA_JOB" && ! -e "$_UUA_JOB_DIR/$_UUA_JOB.unverified" ]]; then
+      : >"$_UUA_JOB_DIR/$_UUA_JOB.unverified"
+      _sub warn "could not verify running executables with lsof; keeping old releases"
+    fi
+    return 0
+  fi
 
   for exe in /proc/<->/exe(N:A); do
     [[ "$exe" == "$dir"/* ]] && return 0
@@ -989,10 +1101,64 @@ _is_bun_managed() {
 }
 
 
+# Resolve the Homebrew on PATH once, including custom prefixes. These
+# read-only lookups also run with group filters such as --ai alone.
+_brew_init() {
+  [[ "$_UUA_OS" == Darwin ]] || return 0
+  if (( _UUA_FILTERED && ! (_UUA_WANT_BREW || _UUA_WANT_NODE || _UUA_WANT_AI) )); then
+    (( ! _UUA_PRUNE_ONLY && (_UUA_WANT_CASK || _UUA_WANT_RUST || _UUA_WANT_PYTHON) )) || return 0
+  fi
+  local bin prefix cellar caskroom
+  bin="$(whence -p brew)" || return 0
+  # Preserve the selected bin/brew symlink. Later jobs may change PATH.
+  _UUA_BREW_BIN="${bin:a}"
+  prefix="$(_brew_cmd --prefix 2>/dev/null)" || return 1
+  [[ "$prefix" == /* && "$prefix" != / ]] || return 1
+  cellar="$(_brew_cmd --cellar 2>/dev/null)"
+  caskroom="$(_brew_cmd --caskroom 2>/dev/null)"
+  [[ "$cellar" == /* ]] || cellar="$prefix/Cellar"
+  [[ "$caskroom" == /* ]] || caskroom="$prefix/Caskroom"
+  _UUA_BREW_PREFIX="${prefix:A}"
+  _UUA_CELLAR="${cellar:A}"
+  _UUA_CASKROOM="${caskroom:A}"
+}
+
+
+_is_brew_managed() {
+  [[ "$_UUA_OS" == Darwin ]] || return 1
+  local bin real prefix cellar token="$1"
+  bin="$(command -v "$1" 2>/dev/null)" || return 1
+  [[ "$bin" == /* ]] || return 1
+  real="${bin:A}"
+  # A second Homebrew may coexist under Rosetta. Never self-update
+  # its binaries even when that brew is not the one on PATH.
+  for prefix in "$_UUA_BREW_PREFIX" "$_UUA_BREW_STANDARD[@]"; do
+    [[ -n "$prefix" ]] || continue
+    [[ "$real" == "$prefix"/(Cellar|Caskroom)/* ]] && return 0
+    # Node copies npm outside the Cellar. Check the prefix that
+    # contains this npm, leaving unrelated global packages alone.
+    if [[ "$1" == npm && "$real" == "$prefix"/lib/node_modules/npm/* ]]; then
+      cellar="$prefix/Cellar"
+      [[ "$prefix" == "$_UUA_BREW_PREFIX" ]] && cellar="$_UUA_CELLAR"
+      [[ -d "$cellar/node" || -d "$cellar/npm" ]] && return 0
+    fi
+  done
+  [[ -n "$_UUA_BREW_PREFIX" ]] || return 1
+  [[ "$real" == "$_UUA_CELLAR"/* || "$real" == "$_UUA_CASKROOM"/* ]] && return 0
+  [[ "$real" == "$_UUA_BREW_PREFIX/bin/$1" ]] || return 1
+  case "$1" in
+    agy) token=antigravity-cli ;;
+    claude) token=claude-code ;;
+  esac
+  [[ -d "$_UUA_CASKROOM/$token" || -d "$_UUA_CELLAR/$token" ]]
+}
+
+
 # dpkg is asked only about files outside $HOME, where it never installs.
 _is_apt_managed() {
   local bin
 
+  [[ "$_UUA_OS" == Linux ]] || return 1
   command -v dpkg-query >/dev/null 2>&1 || return 1
 
   bin="$(command -v "$1" 2>/dev/null)"
@@ -1002,7 +1168,7 @@ _is_apt_managed() {
 }
 
 
-# Which package manager installed command $1, into REPLY: apt, npm or
+# Which package manager installed command $1, into REPLY: apt, brew, npm or
 # bun, "native" for an installer of its own, "absent" when it is not
 # installed. It decides what the tool's job waits for.
 _tool_owner() {
@@ -1015,7 +1181,9 @@ _tool_owner() {
   [[ "$bin" == /* ]] || return 0
   real="${bin:A}"
 
-  if _is_apt_managed "$1"; then
+  if _is_brew_managed "$1"; then
+    REPLY=brew
+  elif _is_apt_managed "$1"; then
     REPLY=apt
   elif _is_npm_managed "$1" || [[ -n "${NVM_DIR:-}" && "$real" == "$NVM_DIR"/versions/node/* ]]; then
     REPLY=npm
@@ -1037,6 +1205,30 @@ _resolve_npm_root() {
 }
 
 
+# In a subshell the lock lasts through the command, including when
+# the caller is a pipeline. Do not exec the command in its place.
+_file_lock() (
+  local file="$1" fd rc
+  local -a flags
+  shift
+  if [[ "$1" == -s ]]; then
+    flags=(-s)
+    shift
+  fi
+  if [[ "$_UUA_OS" == Darwin ]]; then
+    : >>"$file" || return 1
+    (( $#flags )) && flags=(-r)
+    zsystem flock $flags -f fd "$file" || return 1
+    "$@"
+    rc=$?
+    zsystem flock -u "$fd"
+    return "$rc"
+  fi
+
+  flock $flags -o "$file" "$@"
+)
+
+
 # Runs "$@" under the lock of global package tree $1 (npm or bun), which
 # the jobs sharing that tree take to write it; "-s" after the name takes
 # it shared, to read the tree while nothing writes it. -o keeps the
@@ -1046,12 +1238,7 @@ _with_lock() {
 
   shift
 
-  if [[ "$1" == -s ]]; then
-    shift
-    flock -s -o "$lock" "$@"
-  else
-    flock -o "$lock" "$@"
-  fi
+  _file_lock "$lock" "$@"
 }
 
 
@@ -1064,7 +1251,7 @@ _with_lock() {
 # owner's pid when the lock is held.
 _acquire_run_lock() {
   REPLY="$(
-    flock "$_UUA_RUN_LOCK.guard" sh -c '
+    _file_lock "$_UUA_RUN_LOCK.guard" sh -c '
       if ! mkdir -m 700 "$1" 2>/dev/null; then
         owner=$(cat "$1/pid" 2>/dev/null)
 
@@ -1158,6 +1345,23 @@ _managed_packages() {
 # a time (one npm process per package, in turn, takes seconds each);
 # "name -" for a lookup that failed.
 _registry_latest() {
+  # The macOS base system has no GNU timeout. Run the same bounded
+  # queries in batches, waiting only for the children started here.
+  if [[ "$_UUA_OS" == Darwin ]]; then
+    local name v
+    local -a pids
+    for name; do
+      ( v="$(_npm_latest "$name")"; print -r -- "$name ${v:--}" ) &
+      pids+=($!)
+      if (( $#pids == 8 )); then
+        wait $pids
+        pids=()
+      fi
+    done
+    (( $#pids )) && wait $pids
+    return 0
+  fi
+
   print -rl -- "$@" |
     xargs -P 8 -n 1 sh -c '
       v=$(timeout "$0" npm view "$1" version --silent 2>/dev/null | head -n 1)
@@ -1712,6 +1916,140 @@ _step_apt_prune() {
 
 
 # ─────────────────────────────────────────────────────────────
+# Job: Homebrew
+# ─────────────────────────────────────────────────────────────
+
+# Keep metadata refresh and cleanup explicit. These variables belong
+# to brew and must not affect unrelated updaters.
+_brew_cmd() (
+  export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+  export HOMEBREW_NO_COLOR=1 HOMEBREW_NO_ASK=1 HOMEBREW_NO_SUDO=1
+  unset HOMEBREW_FORCE_API_AUTO_UPDATE
+  command "$_UUA_BREW_BIN" "$@"
+)
+
+
+# --verbose retains the installed and available versions, and marks
+# pins which an untargeted upgrade will deliberately skip.
+_brew_outdated() {
+  local kind="$1" log="$2" line
+  reply=()
+  _run_task "checking $kind updates" "$log" "$_UUA_INSTALL_LIMIT" \
+    _brew_cmd outdated "--$kind" --verbose ||
+    { _step_error "unable to check $kind updates" "$log"; return }
+
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -n "$line" && "$line" != *' [pinned at '* ]] && reply+=("$line")
+  done <"$log"
+  return 0
+}
+
+
+# Homebrew prints an autoremove heading followed by one bare name
+# per formula. Require the full list before allowing cleanup.
+_brew_cleanup_preview() {
+  local line header='^(==> )?Would autoremove ([0-9]+) '
+  local -i remaining=0
+  local -a match
+  reply=()
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if (( remaining )); then
+      [[ "$line" == [[:alnum:]@]* && "$line" != *[[:space:]]* ]] || return 1
+      reply+=("Would autoremove $line")
+      (( --remaining ))
+    elif [[ "$line" =~ $header ]]; then
+      remaining=$match[2]
+    elif [[ "$line" == ('==> '|'')'Would autoremove'* ]]; then
+      return 1
+    elif [[ "$line" == ('==> '|'')'Would '* ]]; then
+      reply+=("$line")
+    fi
+  done <"$1"
+  (( remaining == 0 ))
+}
+
+
+# Both selections share one job so only one brew process writes the
+# prefix at a time. Prefix-wide cleanup belongs to the formula group.
+_step_brew() {
+  local log="$_UUA_RUN_DIR/brew" kind line
+  local -a kinds pending
+  local -i n=0 cleaned=0
+
+  if (( ! _UUA_PRUNE_ONLY )); then
+    _group_enabled _UUA_WANT_BREW && kinds+=(formula)
+    (( _UUA_WANT_CASK )) && kinds+=(cask)
+    if (( ! _UUA_CHECK_ONLY )); then
+      _phase 0 0.2 4
+      _run_task "refreshing Homebrew" "$log-update.log" "$_UUA_INSTALL_LIMIT" _brew_cmd update ||
+        { _step_error "brew update failed" "$log-update.log"; return }
+    fi
+
+    _phase 0.2 0.85 10
+    for kind in $kinds; do
+      _brew_outdated "$kind" "$log-$kind.log" || return 1
+      pending=("${reply[@]}")
+      (( $#pending )) || continue
+      (( n += $#pending ))
+
+      if (( _UUA_CHECK_ONLY )); then
+        for line in $pending; do _sub available "$line"; done
+        continue
+      fi
+
+      if ! _run_task "upgrading $kind packages" "$log-$kind-upgrade.log" "$_UUA_INSTALL_LIMIT" \
+        _brew_cmd upgrade "--$kind"; then
+        if [[ "$kind" == cask ]]; then
+          _sub warn "For casks requiring sudo, run brew upgrade --cask manually in a terminal"
+          for line in $pending; do _sub note "$line"; done
+        fi
+        _step_error "brew upgrade --$kind failed" "$log-$kind-upgrade.log"
+        return
+      fi
+      _brew_outdated "$kind" "$log-$kind-after.log" || return 1
+      if (( $#reply )); then
+        _step_error "still outdated: ${(j:, :)reply}" "$log-$kind-upgrade.log"
+        return
+      fi
+      for line in $pending; do _sub updated "$line"; done
+    done
+  fi
+
+  if (( _UUA_PRUNE )) && _group_enabled _UUA_WANT_BREW; then
+    _phase 0.85 0.98 3
+    _run_task "checking Homebrew cleanup" "$log-preview.log" "$_UUA_INSTALL_LIMIT" \
+      _brew_cmd cleanup --dry-run ||
+      { _step_error "brew cleanup preview failed" "$log-preview.log"; return }
+    _brew_cleanup_preview "$log-preview.log" ||
+      { _step_error "incomplete Homebrew cleanup preview" "$log-preview.log"; return }
+    if (( $#reply )); then
+      if (( _UUA_CHECK_ONLY )); then
+        for line in $reply; do _sub available "$line"; done
+      else
+        _run_task "cleaning Homebrew" "$log-cleanup.log" "$_UUA_INSTALL_LIMIT" _brew_cmd cleanup ||
+          { _step_error "brew cleanup failed" "$log-cleanup.log"; return }
+        _sub updated "Homebrew cleanup completed"
+      fi
+      cleaned=1
+    fi
+  fi
+
+  if (( n || cleaned )); then
+    if (( _UUA_CHECK_ONLY )); then
+      (( n )) && _row available "$n update(s) available" || _row available "cleanup available"
+      _mark_available
+    else
+      (( n )) && _row updated "$n package(s) upgraded" || _row updated "cleanup completed"
+      _mark_updated
+    fi
+  else
+    (( _UUA_PRUNE_ONLY )) && _row ok "nothing to clean up" || _row ok "up to date"
+    _mark_uptodate
+  fi
+}
+
+
+# ─────────────────────────────────────────────────────────────
 # Job: Node.js / nvm
 # ─────────────────────────────────────────────────────────────
 
@@ -1720,7 +2058,18 @@ _load_nvm() {
 
   command -v nvm >/dev/null 2>&1 && return 0
 
-  [[ -s "$NVM_DIR/nvm.sh" ]] && source "$NVM_DIR/nvm.sh"
+  if [[ -s "$NVM_DIR/nvm.sh" ]]; then
+    source "$NVM_DIR/nvm.sh"
+  elif [[ -n "$_UUA_BREW_PREFIX" ]]; then
+    local formula="$_UUA_BREW_PREFIX/opt/nvm"
+    if (( _UUA_CHECK_ONLY )); then
+      # The formula wrapper creates NVM_DIR and links. Bypass it
+      # entirely during checks, even when libexec is missing.
+      [[ -s "$formula/libexec/nvm.sh" ]] && source "$formula/libexec/nvm.sh" --no-use
+    elif [[ -s "$formula/nvm.sh" ]]; then
+      source "$formula/nvm.sh"
+    fi
+  fi
 
   command -v nvm >/dev/null 2>&1
 }
@@ -2096,6 +2445,12 @@ _step_npm() {
 
   current="$(npm --version 2>/dev/null)"
 
+  if _is_brew_managed npm; then
+    _row ok "${current:-unknown} · managed by Homebrew"
+    _mark_uptodate
+    return 0
+  fi
+
   _phase 0 0.3 1
   _activity "checking the latest npm"
   latest="$(_fetch npm-latest "$_UUA_QUERY_LIMIT" _npm_latest npm)"
@@ -2149,6 +2504,12 @@ _step_bun() {
     { _step_error "curl is needed to check for releases"; return }
 
   current="$(_uua_ver bun --version)"
+
+  if _is_brew_managed bun; then
+    _row ok "${current:-unknown} · managed by Homebrew"
+    _mark_uptodate
+    return 0
+  fi
 
   _phase 0 0.3 1
   _activity "checking the latest release"
@@ -2218,7 +2579,12 @@ _step_rustup() {
 
   # A rustup a package manager shipped cannot replace itself; one from
   # apt has just been handled by the apt job.
-  if _is_apt_managed rustup; then
+  if _is_brew_managed rustup; then
+    current="$(_uua_ver rustup --version)"
+    _row ok "${current:-unknown} · managed by Homebrew"
+    _mark_uptodate
+    return 0
+  elif _is_apt_managed rustup; then
     current="$(_uua_ver rustup --version)"
     _row ok "${current:-unknown} · managed by apt"
     _mark_uptodate
@@ -2417,9 +2783,9 @@ _load_uv() {
 }
 
 
-# Who installed uv, into REPLY: "absent", "apt", "native" for the
+# Who installed uv, into REPLY: "absent", "apt", "brew", "native" for the
 # standalone installer, the one install "uv self update" can replace,
-# or "other" for anything else (pip, pipx, Homebrew, a copied binary).
+# or "other" for anything else (pip, pipx, a copied binary).
 # uv takes its install for the standalone one only when the receipt
 # names the directory the running executable is in, so this does too.
 _uv_owner() {
@@ -2428,7 +2794,10 @@ _uv_owner() {
   REPLY=absent
   bin="$(command -v uv 2>/dev/null)" || return 0
 
-  if _is_apt_managed uv; then
+  if _is_brew_managed uv; then
+    REPLY=brew
+    return 0
+  elif _is_apt_managed uv; then
     REPLY=apt
     return 0
   fi
@@ -2464,6 +2833,12 @@ _step_uv() {
   _uv_owner
 
   case "$REPLY" in
+    brew)
+      _row ok "${current:-unknown} · managed by Homebrew"
+      _mark_uptodate
+      return 0
+      ;;
+
     apt)
       _row ok "${current:-unknown} · managed by apt"
       _mark_uptodate
@@ -3170,7 +3545,7 @@ _codex_prune() {
   local current dir
   local n=0 failed=0
 
-  [[ -d "$root/releases" ]] || return 0
+  [[ -d "$root/releases" && -L "$root/current" ]] || return 0
 
   current="${root}/current"
   current="${current:A}"
@@ -3334,6 +3709,13 @@ _worker_tool() {
   # any update runs, so repair it instead of reporting it unreadable.
   current="$(_uua_ver "$cmd" --version)"
 
+  # Never repair, replace or prune a Homebrew binary from an AI job.
+  if _is_brew_managed "$cmd"; then
+    _write_result "$key" brew "${current:-unknown}"
+    [[ -n "$current" ]] && _extensions_update "$key" "$extensions"
+    return 0
+  fi
+
   if [[ -z "$current" ]]; then
     current="$(_repair_tool "$key" "$cmd" "$repair")"
     [[ -n "$current" ]] && notes+=("binary repaired")
@@ -3453,6 +3835,11 @@ _report_tool() {
 
     ok)
       _row ok "$current · up to date"
+      _mark_uptodate
+      ;;
+
+    brew)
+      _row ok "$current · managed by Homebrew"
       _mark_uptodate
       ;;
 
@@ -3658,9 +4045,16 @@ _plan_add() {
 _plan_build() {
   local row key
 
+  if [[ -n "$_UUA_BREW_PREFIX" ]] &&
+    { _group_enabled _UUA_WANT_BREW || (( _UUA_WANT_CASK && ! _UUA_PRUNE_ONLY )); }
+  then
+    _plan_add brew system Homebrew "" _step_brew
+  fi
+
   # A --prune-only run plans only the removals: the APT packages
   # nothing needs, the old Node.js releases and the old releases of an
-  # AI CLI with an installer of its own. Nothing waits for anything.
+  # AI CLI with an installer of its own. On macOS, allow brew to
+  # finish cleaning its prefix before running its copy of nvm.
   # The Rust group, whose toolchains are never removed, plans nothing
   # at all, and neither does the Python group (uv keeps the patch
   # releases it replaced because environments may still use them) or
@@ -3671,8 +4065,10 @@ _plan_build() {
     _group_enabled _UUA_WANT_APT &&
       _plan_add apt system apt "" _step_apt_prune 0
 
-    _group_enabled _UUA_WANT_NODE &&
+    if _group_enabled _UUA_WANT_NODE; then
       _plan_add prune node prune "" _step_node_prune 0
+      [[ -n "$_UUA_J_NAME[brew]" ]] && _UUA_J_DEPS[prune]=brew
+    fi
 
     if _group_enabled _UUA_WANT_AI; then
       for row in $_UUA_TOOLS; do
@@ -3735,9 +4131,8 @@ _plan_build() {
     # there are no toolchains to update.
     _UUA_J_OWNER[rust]="$REPLY"
 
-    # A rustup apt owns has just been updated by the apt job; this one
-    # waits before reporting it managed.
-    [[ "$REPLY" == apt ]] && _UUA_J_DEPS[rustup]=apt
+    # Wait for the owning manager before reading the installed version.
+    [[ "$REPLY" == (apt|brew) ]] && _UUA_J_DEPS[rustup]="$REPLY"
   fi
 
   if _group_enabled _UUA_WANT_PYTHON; then
@@ -3757,7 +4152,7 @@ _plan_build() {
     _UUA_J_OWNER[python]="$REPLY"
     _UUA_J_OWNER[uv-tools]="$REPLY"
 
-    [[ "$REPLY" == apt ]] && _UUA_J_DEPS[uv]=apt
+    [[ "$REPLY" == (apt|brew) ]] && _UUA_J_DEPS[uv]="$REPLY"
   fi
 
   # Oh My Zsh and the plugins in its custom directory are separate
@@ -3779,8 +4174,21 @@ _plan_build() {
       _UUA_J_OWNER[$key]="$REPLY"
 
       case "$REPLY" in
-        apt|npm|bun) _UUA_J_DEPS[$key]="$REPLY" ;;
+        apt|brew|npm|bun) _UUA_J_DEPS[$key]="$REPLY" ;;
       esac
+    done
+  fi
+
+  # An upgrade can relink Node, npm and Bun. Finish it before using
+  # their global trees, including CLI jobs in an --ai --brew run.
+  if [[ -n "$_UUA_J_NAME[brew]" ]] && {
+    _is_brew_managed node || _is_brew_managed npm || _is_brew_managed bun ||
+      [[ -s "$_UUA_BREW_PREFIX/opt/nvm/nvm.sh" ]]
+  }; then
+    for key in $_UUA_PLAN; do
+      if [[ "$key" == (node|bun) || "$_UUA_J_OWNER[$key]" == (npm|bun) ]]; then
+        _UUA_J_DEPS[$key]="${_UUA_J_DEPS[$key]:+$_UUA_J_DEPS[$key] }brew"
+      fi
     done
   fi
 
@@ -3809,22 +4217,22 @@ _prefetch_all() {
     command -v nvm >/dev/null 2>&1 &&
       _prefetch node-lts "$_UUA_QUERY_LIMIT" _node_lts_remote
 
-    if command -v npm >/dev/null 2>&1; then
-      _prefetch npm-latest "$_UUA_QUERY_LIMIT" _npm_latest npm
+    if command -v npm >/dev/null 2>&1 && [[ "$_UUA_J_DEPS[node]" != brew ]]; then
+      _is_brew_managed npm || _prefetch npm-latest "$_UUA_QUERY_LIMIT" _npm_latest npm
       _prefetch npm-g-latest "$_UUA_INSTALL_LIMIT" _globals_latest _npm_global_packages
 
       [[ -f "$(_bun_global_root)/package.json" ]] &&
         _prefetch bun-g-latest "$_UUA_INSTALL_LIMIT" _globals_latest _bun_global_packages
     fi
 
-    command -v bun >/dev/null 2>&1 &&
+    command -v bun >/dev/null 2>&1 && ! _is_brew_managed bun &&
       _prefetch bun-latest "$_UUA_QUERY_LIMIT" _bun_latest
   fi
 
   if (( ${+_UUA_J_NAME[rustup]} )); then
     # A rustup a package manager owns follows its releases, not the
     # channel it self-updates from.
-    [[ "$_UUA_J_OWNER[rustup]" != (absent|apt) ]] &&
+    [[ "$_UUA_J_OWNER[rustup]" != (absent|apt|brew) ]] &&
       _prefetch rustup-latest "$_UUA_QUERY_LIMIT" _rustup_latest
   fi
 
@@ -3838,7 +4246,8 @@ _prefetch_all() {
     key="ai-$reply[1]"
 
     (( ${+_UUA_J_NAME[$key]} )) || continue
-    [[ "$_UUA_J_OWNER[$key]" == (absent|apt) ]] && continue
+    [[ "$_UUA_J_OWNER[$key]" == (absent|apt|brew) ]] && continue
+    [[ "$_UUA_J_DEPS[$key]" == *brew* && "$reply[4]" == npm:* ]] && continue
 
     _prefetch "$key" "$_UUA_QUERY_LIMIT" _latest_version "$reply[4]" "$reply[10]" "$reply[3]"
   done
@@ -4951,7 +5360,7 @@ _usage() {
   cat <<EOF
 UUA $UUA_VERSION — Universal Update All
 
-Updates APT packages, Node.js (through nvm), npm, Bun, the global
+Updates APT or Homebrew packages, Node.js (through nvm), npm, Bun, global
 npm/bun packages, rustup with the Rust toolchains it manages, uv with
 the Python versions and tools it manages, Oh My Zsh with the plugins
 cloned into it and a set of AI coding CLIs in one run.
@@ -4960,17 +5369,17 @@ Usage: uua [options]
 
 Options:
   --check       Report available updates without installing or removing
-                anything. Asks for no sudo password; APT is checked
-                against the package metadata already on disk.
-  --prune       Also remove what the updates superseded: Node.js
-                releases older than the LTS, Codex releases other than
-                the current one, and APT packages nothing needs. A
-                release a running process uses is kept.
+                anything. Skips sudo, apt-get update and brew update.
+  --prune       Also remove old Node.js and standalone Codex releases
+                and run APT or Homebrew cleanup. Keeps the default
+                Node.js version and releases still in use.
   --prune-only  Only that removal; nothing is updated or installed.
                 Takes the same group flags; the Rust, Python and zsh
                 groups have nothing to prune. With --check it reports
                 what would go.
-  --apt         Only the APT group
+  --apt         Only APT packages (Linux)
+  --brew        Only Homebrew formulae (macOS)
+  --cask        Only Homebrew casks (macOS, opt in)
   --node        Only the Node.js group: node, npm, bun and the global
                 npm/bun packages
   --rust        Only the Rust group: rustup and the toolchains it manages
@@ -4987,22 +5396,23 @@ Options:
   --version     Print the version
   -h, --help    Show this help
 
-Group flags combine ("uua --apt --ai"); without one every group runs.
+Group flags combine ("uua --brew --cask" or "uua --apt --ai").
+By default all applicable groups except casks run.
 The sudo password is asked for once, before anything runs, and only
 when the APT group runs outside --check.
 
 How it runs:
   Every step is a job, and a job starts as soon as the ones it builds
   on have finished:
-    apt
+    apt or Homebrew → tools installed through that manager
     node → npm → npm globals
     bun → bun globals (after node too: it looks packages up with npm)
-    rustup → rust toolchains (after apt too, when apt installed rustup)
-    uv → python versions, uv tools (after apt too, when apt installed uv)
+    rustup → rust toolchains
+    uv → python versions, uv tools
     oh-my-zsh, omz plugins
     AI CLIs (${(j:, :)labels}):
-      from the start when they update themselves; after apt, npm or bun
-      when that package manager installed them
+      Native tools start immediately. Managed tools wait for apt, npm,
+      bun or Homebrew when that manager is in the plan.
   With --prune, old Node.js releases are removed last. A --prune-only
   run plans only the removal jobs. --check changes nothing, so every
   job starts at once. The registry and release queries all go out
@@ -5013,7 +5423,7 @@ How it runs:
 
   On a terminal a live board shows each job's state, what it is doing
   and the latest line of its log, and a progress bar in the color of its
-  group (apt, node, bun, rust, python, zsh, AI CLIs), under a bar for
+  group (system, node, bun, rust, python, zsh, AI CLIs), under a bar for
   the whole run; the last frame stays, with the details. Elsewhere each
   job prints once, when it finishes.
 
@@ -5026,8 +5436,19 @@ APT:
   package held with "apt-mark hold" is left out. --check looks at the
   lists on disk.
 
+Homebrew (macOS)
+  Uses the brew selected at startup. Runs brew update once, then checks
+  and upgrades unpinned formulae by default. Select --cask to upgrade
+  casks or --brew --cask for both. --check uses brew outdated without
+  refreshing metadata. --prune with the formula group runs brew cleanup
+  across the prefix. Preview it with --check --prune-only --brew.
+  Homebrew runs with sudo disabled. Upgrade casks requiring administrator
+  access manually in a terminal with brew upgrade --cask.
+  A tool installed by Homebrew is left to Homebrew even when another
+  group is selected alone. UUA does not update macOS itself.
+
 AI CLIs:
-  A tool whose executable apt owns is left to apt. Pi's extension
+  A tool owned by apt or Homebrew is left to that manager. Pi's extension
   packages are refreshed with "pi update --extensions" whenever pi is
   installed; --check skips them, as pi has no dry run.
 
@@ -5042,8 +5463,8 @@ Rust:
   Updates rustup itself ("rustup self update"), then the toolchains
   it tracks ("rustup update --no-self-update"): stable, beta, nightly
   and the like. Toolchains pinned to an exact release and binaries
-  installed with "cargo install" are left alone. A rustup apt owns is
-  left to apt.
+  installed with "cargo install" are left alone. A package manager's
+  rustup is left to that manager.
 
 Python:
   Updates uv itself ("uv self update") when its standalone installer
@@ -5076,9 +5497,9 @@ Global packages:
   alone.
 
 Removal:
-  Nothing is removed without --prune; without it, uua reports what
-  --prune would remove. --prune-only runs that removal on its own,
-  with no updates around it.
+  Cleanup requires --prune or --prune-only. The latter performs no
+  updates. On macOS, if lsof cannot verify executable paths, UUA
+  keeps old Node.js and standalone Codex releases and warns.
 
 Time limits:
   ${_UUA_QUERY_LIMIT}s per version query, $(( _UUA_INSTALL_LIMIT / 60 ))min per install, $(( _UUA_WORKER_LIMIT / 60 ))min per AI CLI, Rust,
@@ -5108,6 +5529,8 @@ EOF
 # without a filter flag every group runs, with one only the selected
 # groups do.
 _group_enabled() {
+  [[ "$1" == _UUA_WANT_APT && "$_UUA_OS" != Linux ]] && return 1
+  [[ "$1" == _UUA_WANT_BREW && "$_UUA_OS" != Darwin ]] && return 1
   (( _UUA_FILTERED )) || return 0
 
   (( $1 ))
@@ -5180,6 +5603,8 @@ main() {
       --no-color)   _UUA_NO_COLOR=1 ;;
       --verbose)    _UUA_VERBOSE=1 ;;
       --apt)       _UUA_WANT_APT=1 _UUA_FILTERED=1 ;;
+      --brew)      _UUA_WANT_BREW=1 _UUA_FILTERED=1 ;;
+      --cask)      _UUA_WANT_CASK=1 _UUA_FILTERED=1 ;;
       --node)      _UUA_WANT_NODE=1 _UUA_FILTERED=1 ;;
       --rust)      _UUA_WANT_RUST=1 _UUA_FILTERED=1 ;;
       --python)    _UUA_WANT_PYTHON=1 _UUA_FILTERED=1 ;;
@@ -5205,6 +5630,20 @@ main() {
 
     shift
   done
+
+  if [[ "$_UUA_OS" == Darwin ]]; then
+    if (( _UUA_WANT_APT )); then
+      print -u2 -- "--apt is Linux-only. Use --brew or --cask on macOS."
+      return 2
+    fi
+    if ! zsystem supports flock; then
+      print -u2 -- "uua: macOS requires a zsh with zsystem flock support."
+      return 1
+    fi
+  elif (( _UUA_WANT_BREW || _UUA_WANT_CASK )); then
+    print -u2 -- "--brew and --cask are available on macOS."
+    return 2
+  fi
 
   # "Also prune" and "only prune" contradict each other; the removals
   # are the same either way.
@@ -5255,6 +5694,14 @@ main() {
     : >"$_UUA_STREAM"
   fi
 
+  if ! _brew_init; then
+    _fail "Unable to resolve the Homebrew prefix"
+    return 1
+  fi
+  if (( _UUA_WANT_BREW || (_UUA_WANT_CASK && ! _UUA_PRUNE_ONLY) )) && [[ -z "$_UUA_BREW_PREFIX" ]]; then
+    _info "Homebrew not found on PATH; skipping Homebrew"
+  fi
+
   # Every job works on the Node new shells get, nvm's default, from the
   # start: the node job hands on a newer one when it installs it. The
   # invoking shell's own is remembered, for the note that it changed.
@@ -5278,7 +5725,9 @@ main() {
   # A prune-only run whose groups have nothing to prune (only --rust,
   # say) would show an empty board; say so instead.
   if (( _UUA_PRUNE_ONLY && $#_UUA_PLAN == 0 )); then
-    _info "Nothing to prune for the selected groups: only APT, Node.js and Codex have old releases to remove"
+    local system=APT
+    [[ "$_UUA_OS" == Darwin ]] && system=Homebrew
+    _info "Nothing to prune for the selected groups: only $system, Node.js and Codex have old releases to remove"
     return 0
   fi
 
@@ -5287,7 +5736,7 @@ main() {
   # The sudo password comes before the board, while no redraw can hide
   # the prompt; the queries above are already out. --check never needs
   # root, and neither does a run without the apt group.
-  if (( ! _UUA_CHECK_ONLY )) && _group_enabled _UUA_WANT_APT; then
+  if (( ! _UUA_CHECK_ONLY )) && [[ -n "$_UUA_J_NAME[apt]" ]] && command -v apt-get >/dev/null 2>&1; then
     _collect_sudo_password || return 1
   fi
 

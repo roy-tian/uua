@@ -16,6 +16,7 @@ check:
 # Unit and command-line tests against stub commands; no network or sudo.
 test: check
 	zsh tests/test.zsh
+	zsh tests/macos.zsh
 	sh tests/install.sh
 
 # A full run with the live board, against a fake system built by

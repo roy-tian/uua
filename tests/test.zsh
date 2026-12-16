@@ -5,7 +5,8 @@
 # package manager is touched. Run with `make test`.
 
 ROOT="${0:A:h:h}"
-TMP="$(mktemp -d)"
+TMP="$(mktemp -d)" || exit 1
+TMP="${TMP:A}"
 trap 'rm -rf -- "$TMP"' EXIT
 
 export XDG_STATE_HOME="$TMP/state"
@@ -13,6 +14,7 @@ export NO_COLOR=1
 mkdir -p "$XDG_STATE_HOME/uua" "$TMP/bin"
 
 source "$ROOT/uua"
+host_os="$_UUA_OS"
 
 _init_colors
 path=("$TMP/bin" $path)
@@ -295,10 +297,13 @@ case "$url" in
   */manifests/linux_arm64.json)      printf "{\"version\":\"v1.6.1\"}\n" ;;
   */manifests/linux_amd64_musl.json) printf "{\"version\": \"1.6.2\"}\n" ;;
   */manifests/linux_arm64_musl.json) printf "{\"version\": \"1.6.3\"}\n" ;;
+  */manifests/darwin_arm64.json)     printf "{\"version\": \"1.6.4\"}\n" ;;
+  */manifests/darwin_amd64.json)     printf "{\"version\": \"1.6.5\"}\n" ;;
   *) exit 22 ;;
 esac'
 
 _UUA_LIB_DIR="$TMP/agy-lib"
+_UUA_OS=Linux
 mkdir -p "$_UUA_LIB_DIR"
 
 stub uname 'echo x86_64'
@@ -320,6 +325,9 @@ rm -f "$_UUA_LIB_DIR/libc.musl-x86_64.so.1"
 stub uname 'echo arm64'
 stub ldd 'echo "musl libc (aarch64)" >&2; exit 1'
 expect "agy manifest: musl from ldd" 1.6.3 "$(_agy_latest)"
+expect "agy manifest: Apple Silicon ignores ldd" 1.6.4 "$(_UUA_OS=Darwin; _agy_latest)"
+stub uname 'echo x86_64'
+expect "agy manifest: Intel Mac" 1.6.5 "$(_UUA_OS=Darwin; _agy_latest)"
 
 stub uname 'echo riscv64'
 expect "agy manifest: unsupported arch" "" "$(_agy_latest)"
@@ -329,6 +337,7 @@ stub curl 'exit 22'
 expect "agy manifest: unreachable" "" "$(_agy_latest)"
 
 _UUA_LIB_DIR=/lib
+_UUA_OS="$host_os"
 rm -f "$TMP/bin/uname" "$TMP/bin/ldd"
 rehash
 
@@ -512,6 +521,7 @@ _UUA_CHECK_ONLY=0
 # A rustup dpkg owns is apt's, and a version query that fails is a
 # failure, not "current". The rehash drops the real dpkg-query the
 # earlier owner tests left in the command hash.
+_UUA_OS=Linux
 stub dpkg-query 'exit 0'
 rehash
 out="$(job_run _step_rustup)"
@@ -528,6 +538,7 @@ rust_plan() {
 rust_plan
 expect "plan: apt's rustup after apt" apt "$_UUA_J_DEPS[rustup]"
 expect "plan: rust after rustup" rustup "$_UUA_J_DEPS[rust]"
+_UUA_OS="$host_os"
 
 rm -f "$TMP/bin/dpkg-query"
 rehash
@@ -735,7 +746,7 @@ expect "uv owner: not installed" absent "$(PATH="$TMP/empty"; uv_owner)"
 
 stub dpkg-query 'exit 0'
 rehash
-expect "uv owner: apt's" apt "$(uv_owner)"
+expect "uv owner: apt's" apt "$(_UUA_OS=Linux; uv_owner)"
 stub dpkg-query 'exit 1'
 rehash
 
@@ -799,7 +810,7 @@ expect "uv job: another installer's counted done" "counts:1 0 0 0" "${${(f)out}[
 
 stub dpkg-query 'exit 0'
 rehash
-out="$(job_run _step_uv)"
+out="$(_UUA_OS=Linux; job_run _step_uv)"
 expect "uv job: apt's to update" yes "$(has "$out" "✓ 0.9.21 · managed by apt")"
 stub dpkg-query 'exit 1'
 rehash
@@ -1040,7 +1051,7 @@ expect "plan: the standalone uv" native "$_UUA_J_OWNER[uv]"
 
 stub dpkg-query 'exit 0'
 rehash
-python_plan
+_UUA_OS=Linux python_plan
 expect "plan: apt's uv after apt" apt "$_UUA_J_DEPS[uv]"
 
 rm -f "$TMP/bin/dpkg-query" "$TMP/bin/uv"
@@ -1360,6 +1371,7 @@ unfunction nvm
 unset NVM_DIR
 
 # The APT prune step: unused packages go, nothing else.
+if [[ "$host_os" == Linux ]]; then
 stub sudo '[ "$1" = -n ] && shift; [ "$1" = true ] && exit 0; exec "$@"'
 stub apt-get "case \" \$* \" in
   *' -s autoremove '*) echo 'Remv old-a'; echo 'Remv old-b' ;;
@@ -1453,6 +1465,7 @@ expect "stranded: none, nothing said" no "$(has "$out" "get no updates")"
 stub apt-mark 'exit 0'
 rm -f "$TMP/bin/apt-get" "$TMP/bin/sudo" "$TMP/bin/dpkg-query"
 rehash
+fi
 
 # The Codex prune job: old standalone releases go without an update.
 export CODEX_HOME="$TMP/codex-prune"
@@ -1502,7 +1515,7 @@ prune_plan() {
   _plan_build
 }
 
-prune_plan 1 0 0 0
+_UUA_OS=Linux prune_plan 1 0 0 0
 expect "plan: prune-only apt" "_step_apt_prune" "$_UUA_J_FUNC[apt]"
 expect "plan: prune-only apt alone" 1 "$#_UUA_PLAN"
 
@@ -1823,6 +1836,7 @@ expect "verbose: job still reported" yes "$(has "$out" "Fake         1.0.0 → 2
 
 # The APT job asks for a reboot only when its own upgrade wrote the
 # flag, not for one an earlier upgrade left behind.
+if [[ "$host_os" == Linux ]]; then
 stub sudo '[ "$1" = -n ] && shift; [ "$1" = true ] && exit 0; exec "$@"'
 stub apt-get "case \" \$* \" in
   *' -s upgrade '*) [ -e $TMP/apt-pending ] && echo 'Inst libfake (1.1)' ;;
@@ -1863,6 +1877,7 @@ touch "$TMP/apt-pending"
 expect "reboot: in the summary" yes "$(has "$(apt_reboot >/dev/null; _summary)" "A reboot is required")"
 expect "reboot: not in the next run's" no "$(has "$(apt_reboot >/dev/null; _summary)" "A reboot is required")"
 rm -f "$TMP/bin/apt-get" "$TMP/bin/sudo"
+fi
 
 
 # ── Run lock ────────────────────────────────────────────────
@@ -1888,8 +1903,8 @@ expect "lock: released" no "$([[ -e "$_UUA_RUN_LOCK" ]] && print yes || print no
 
 # ── Command line ────────────────────────────────────────────
 
-expect "cli: version" "UUA 0.1.9" "$(zsh "$ROOT/uua" --version)"
-expect "cli: --verbose accepted" "UUA 0.1.9" "$(zsh "$ROOT/uua" --verbose --version)"
+expect "cli: version" "UUA 0.2.0" "$(zsh "$ROOT/uua" --version)"
+expect "cli: --verbose accepted" "UUA 0.2.0" "$(zsh "$ROOT/uua" --verbose --version)"
 
 zsh "$ROOT/uua" --bogus 2>/dev/null
 expect "cli: unknown option" 2 $?
@@ -1905,7 +1920,7 @@ expect "cli: prune-only rust says so" yes \
 out="$(zsh "$ROOT/uua" --prune-only --python 2>/dev/null)"
 expect "cli: prune-only python exits clean" 0 $?
 expect "cli: prune-only python says why" yes \
-  "$(has "$out" "only APT, Node.js and Codex have old releases to remove")"
+  "$(has "$out" "Node.js and Codex have old releases to remove")"
 
 out="$(zsh "$ROOT/uua" --prune-only --zsh 2>/dev/null)"
 expect "cli: prune-only zsh exits clean" 0 $?
@@ -1927,9 +1942,13 @@ expect "cli: absent tools are not counted" yes "$(has "$out" "Summary  1 item(s)
 
 # The same run on a terminal: the live board, its last frame kept.
 if command -v script >/dev/null 2>&1; then
+  terminal=(script -qec "stty cols 100 rows 30; zsh '$ROOT/uua' --check --ai" /dev/null)
+  if [[ "$OSTYPE" == darwin* ]]; then
+    terminal=(script -q /dev/null /bin/sh -c "stty cols 100 rows 30; zsh '$ROOT/uua' --check --ai")
+  fi
   out="$(
-    PATH="$TMP/bin:/usr/bin:/bin" NVM_DIR="$TMP/no-nvm" \
-      script -qec "stty cols 100 rows 30; zsh '$ROOT/uua' --check --ai" /dev/null 2>/dev/null
+    TERM=xterm PATH="$TMP/bin:/usr/bin:/bin" NVM_DIR="$TMP/no-nvm" \
+      "$terminal[@]" 2>/dev/null
   )"
   expect "live: exit status kept" 100 $?
   expect "live: cursor hidden, then shown" yes \
@@ -2004,7 +2023,12 @@ if zmodload zsh/zpty 2>/dev/null; then
 fi
 
 
-# ── A whole run ─────────────────────────────────────────────
+# ── A whole Linux run (the Darwin runs are in macos.zsh) ────
+
+if [[ "$host_os" != Linux ]]; then
+  print -r -- "$passed passed, $failed failed"
+  exit $(( failed != 0 ))
+fi
 
 # Against the fake system of tests/fakesys.zsh: every tool behind, Node
 # 22 installed with 24 out.
