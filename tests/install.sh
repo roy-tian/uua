@@ -128,6 +128,56 @@ grep -qx 'apt-get install -y zsh util-linux' "$home/apt-log"
 ok 'install only missing packages; stop on APT failure'
 
 setup
+# -f reads no rc file, so fpath is what the binary and the environment
+# provide; for a zsh installed rootless from a .deb, none of its functions.
+# FPATH stands in for that here: the version check must not need is-at-least.
+run FPATH=/nonexistent
+[ -x "$home/.local/bin/uua" ]
+ok 'install with a zsh whose fpath lacks is-at-least'
+
+setup
+# zsh 4.3 for the version probe alone; every other call is the real zsh.
+real_zsh=$(command -v zsh)
+rm "$bin/zsh"
+cat >"$bin/zsh" <<STUB
+#!/bin/sh
+[ "\$1" = -fc ] && exec "$real_zsh" -fc "ZSH_VERSION=4.3.17; \$2"
+exec "$real_zsh" "\$@"
+STUB
+chmod +x "$bin/zsh"
+if run; then exit 1; fi
+grep -q 'zsh 5.0 or newer is required (found 4.3.17)' "$home/output"
+[ ! -e "$home/.local/bin/uua" ]
+ok 'reject an old zsh, naming the version found'
+
+setup
+# A zsh that does not run at all is reported as that, not as too old.
+rm "$bin/zsh"
+printf '#!/bin/sh\nexit 127\n' >"$bin/zsh"
+chmod +x "$bin/zsh"
+if run; then exit 1; fi
+grep -q 'this zsh does not run' "$home/output"
+[ ! -e "$home/.local/bin/uua" ]
+ok 'report a zsh that does not run'
+
+setup
+# Every zsh reads .zshenv, scripts included, so without the modules there
+# uua cannot run; the installer finishes and says so.
+printf 'module_path=(/nonexistent)\n' >"$home/.zshenv"
+run
+[ -x "$home/.local/bin/uua" ]
+grep -q 'cannot load the modules UUA needs' "$home/output"
+ok 'warn when zsh cannot load the modules uua needs'
+
+# The installer's probe names the modules uua loads unconditionally.
+probed=$(sed -n 's/^zmodload \(-F \)\{0,1\}//p' "$ROOT/uua" | grep -v '2>/dev/null' | cut -d' ' -f1)
+[ -n "$probed" ] || { printf 'FAIL: no unconditional zmodload lines found in uua\n' >&2; exit 1; }
+for m in $probed; do
+  grep -q "$m" "$ROOT/install.sh" || { printf 'FAIL: %s is not probed\n' "$m" >&2; exit 1; }
+done
+ok 'probe names every module uua loads unconditionally'
+
+setup
 run SHELL=/bin/zsh ZDOTDIR="$home/custom-zsh"
 [ -f "$home/custom-zsh/.zshrc" ]
 [ ! -e "$home/.bashrc" ]

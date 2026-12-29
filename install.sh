@@ -7,6 +7,10 @@ fail() {
   exit 1
 }
 
+warn() {
+  printf 'uua: Warning: %s\n' "$*" >&2
+}
+
 as_root() {
   if [ "$(id -u)" -eq 0 ]; then
     "$@" </dev/null
@@ -39,8 +43,16 @@ main() {
     # Package names above are a fixed list, deliberately split into arguments.
     as_root apt-get install -y $packages
   fi
-  zsh -fc 'autoload -Uz is-at-least; is-at-least 5.0 "$ZSH_VERSION"' ||
-    fail 'zsh 5.0 or newer is required.'
+  # $ZSH_VERSION, not is-at-least: that function is autoloaded from fpath,
+  # which -f leaves as the binary and the environment provide it, so a zsh
+  # installed outside the compiled-in paths (a .deb extracted under $HOME,
+  # for one) cannot load it, however new it is.
+  zsh_version=$(zsh -fc 'print -r -- "$ZSH_VERSION"') ||
+    fail 'zsh 5.0 or newer is required; this zsh does not run.'
+  # The major version ends at the first dot or dash; 0 to 4 are too old.
+  case "${zsh_version%%[.-]*}" in
+    '' | *[!0-9]* | [0-4]) fail "zsh 5.0 or newer is required (found $zsh_version)." ;;
+  esac
 
   bindir="$HOME/.local/bin"
   mkdir -p "$bindir"
@@ -89,6 +101,18 @@ main() {
   printf 'PATH configured in %s. Open a new terminal, then run: uua --check\n' "$rc"
   printf 'Or run now: "%s/uua" --check\n' "$bindir"
   printf 'Run this installer again to upgrade UUA.\n'
+
+  # uua is started as a script: zsh reads .zshenv but no other rc file, and
+  # -f would skip even that. fd 3 keeps rc file chatter out of the probe.
+  modules='zsh/datetime zsh/mathfunc zsh/parameter zsh/system zsh/stat'
+  probe=$(zsh -c "zmodload $modules && print -r -u 3 -- ok" \
+    3>&1 1>/dev/null </dev/null) || :
+  [ "$probe" = ok ] ||
+    warn "This zsh cannot load the modules UUA needs when started as a script,
+which is how uua runs, so uua will not work:
+  $modules
+A zsh installed outside the system paths needs module_path and fpath set in
+~/.zshenv, which every zsh reads."
 }
 
 # Keep execution last so a truncated download cannot run a partial main body.
