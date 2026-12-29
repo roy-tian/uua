@@ -62,9 +62,19 @@ main() {
   trap 'exit 1' HUP INT TERM
 
   printf 'Downloading UUA...\n'
-  curl --fail --silent --show-error --location --connect-timeout 15 --max-time 120 \
-    --retry 2 --proto '=https' --proto-redir '=https' \
-    https://raw.githubusercontent.com/roy-tian/uua/master/uua -o "$tmp"
+  # One curl per attempt, not curl's own --retry: that starts every attempt
+  # over, while --continue-at - picks up where the last one stopped, which is
+  # what a slow or dropping line needs. mktemp's empty file starts at byte 0.
+  attempt=0
+  until curl --fail --silent --show-error --location --connect-timeout 15 --max-time 120 \
+      --continue-at - --proto '=https' --proto-redir '=https' \
+      https://raw.githubusercontent.com/roy-tian/uua/master/uua -o "$tmp"; do
+    attempt=$((attempt + 1))
+    [ "$attempt" -lt 4 ] ||
+      fail "Download failed after $attempt attempts; existing installation was not changed."
+    printf 'Retrying from where it stopped (%s of 4)...\n' "$((attempt + 1))"
+    sleep "$attempt"
+  done
   [ -s "$tmp" ] || fail 'Downloaded script is empty; existing installation was not changed.'
   zsh -n "$tmp" || fail 'Downloaded script failed syntax validation.'
   # -f keeps rc files' startup chatter out of the captured version.

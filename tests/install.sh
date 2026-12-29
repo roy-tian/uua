@@ -20,13 +20,14 @@ setup() {
   home="$TMP/home-$passed"
   bin="$TMP/bin-$passed"
   mkdir -p "$home" "$bin"
-  for tool in mkdir mktemp rm grep dirname chmod mv zsh flock timeout; do
+  for tool in mkdir mktemp rm grep cat dirname chmod mv zsh flock timeout sleep; do
     ln -s "$(command -v "$tool")" "$bin/$tool"
   done
   printf '#!/bin/sh\nprintf "%%s\\n" "${FAKE_OS:-Linux}"\n' >"$bin/uname"
   printf '#!/bin/sh\necho 1000\n' >"$bin/id"
   cat >"$bin/curl" <<'STUB'
 #!/bin/sh
+all=" $* "
 while [ "$#" -gt 0 ]; do
   if [ "$1" = -o ]; then dest=$2; break; fi
   shift
@@ -36,6 +37,15 @@ case "${DOWNLOAD:-ok}" in
   empty) : >"$dest" ;;
   invalid) printf 'if\n' >"$dest" ;;
   wrong) printf 'echo not-uua\n' >"$dest" ;;
+  down) printf 'partial' >"$dest"; exit 28 ;;
+  flaky)
+    # Drops the first transfer; the second has to come as a resumed one.
+    calls=$(cat "$HOME/curl-calls" 2>/dev/null)
+    calls=$((${calls:-0} + 1))
+    echo "$calls" >"$HOME/curl-calls"
+    [ "$calls" -ge 2 ] || { printf 'partial' >"$dest"; exit 28; }
+    case "$all" in *' --continue-at - '*) ;; *) exit 99 ;; esac
+    /bin/cp "$ROOT/uua" "$dest" ;;
   *) /bin/cp "$ROOT/uua" "$dest" ;;
 esac
 STUB
@@ -86,6 +96,22 @@ for mode in fail empty invalid wrong; do
   [ "$(find "$home/.local/bin" -name '.uua-install.*' | wc -l)" -eq 0 ]
   ok "reject $mode download and preserve old installation"
 done
+
+setup
+mkdir -p "$home/.local/bin"
+printf 'previous installation\n' >"$home/.local/bin/uua"
+if run DOWNLOAD=down; then exit 1; fi
+grep -q 'Download failed after 4 attempts' "$home/output"
+[ "$(cat "$home/.local/bin/uua")" = 'previous installation' ]
+[ "$(find "$home/.local/bin" -name '.uua-install.*' | wc -l)" -eq 0 ]
+ok 'give up after four failed downloads, preserving the old installation'
+
+setup
+# The first transfer drops; the next resumes and installs the whole file.
+run DOWNLOAD=flaky
+cmp "$ROOT/uua" "$home/.local/bin/uua"
+[ "$(cat "$home/curl-calls")" = 2 ]
+ok 'resume a download that dropped once'
 
 setup
 if run FAKE_OS=Darwin; then exit 1; fi
