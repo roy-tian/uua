@@ -77,8 +77,10 @@ main() {
   done
   [ -s "$tmp" ] || fail 'Downloaded script is empty; existing installation was not changed.'
   zsh -n "$tmp" || fail 'Downloaded script failed syntax validation.'
-  # -f keeps rc files' startup chatter out of the captured version.
-  version=$(zsh -f "$tmp" --version)
+  # -f keeps rc files' startup chatter out of the captured version, and
+  # with their stderr gone too: a zsh whose modules are off the compiled-in
+  # path reports them here, and the probe below says why, once.
+  version=$(zsh -f "$tmp" --version 2>/dev/null) || :
   case "$version" in
     'UUA '[0-9]*) ;;
     *) fail 'Downloaded script did not report a UUA version.' ;;

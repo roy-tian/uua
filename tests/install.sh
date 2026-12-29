@@ -114,6 +114,30 @@ cmp "$ROOT/uua" "$home/.local/bin/uua"
 ok 'resume a download that dropped once'
 
 setup
+# A zsh whose modules are off the compiled-in path reports them on stderr
+# while the version is captured; that noise must not reach the user, the
+# probe at the end reports it with its reason.
+real_zsh=$(command -v zsh)
+rm "$bin/zsh"
+cat >"$bin/zsh" <<STUB
+#!/bin/sh
+if [ "\$1" = -f ] && [ "\$3" = --version ]; then
+  echo "\$2:32: failed to load module STUB-MODULE-NOISE" >&2
+  echo "UUA 0.0.0"
+  exit 0
+fi
+exec "$real_zsh" "\$@"
+STUB
+chmod +x "$bin/zsh"
+run
+[ -x "$home/.local/bin/uua" ]
+if grep -q 'STUB-MODULE-NOISE' "$home/output"; then
+  printf 'FAIL: module errors reached the user\n' >&2
+  exit 1
+fi
+ok 'keep module errors out of the captured version'
+
+setup
 if run FAKE_OS=Darwin; then exit 1; fi
 [ ! -e "$home/.local/bin/uua" ]
 ok 'reject unsupported OS'
